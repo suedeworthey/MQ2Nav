@@ -86,6 +86,13 @@ PLUGIN_API void OnRemoveGroundItem(PGROUNDITEM pGroundItem)
 		g_mq2Nav->Plugin_OnRemoveGroundItem(pGroundItem);
 }
 
+PLUGIN_API bool OnIncomingChat(const char* Line, uint32_t Color)
+{
+	if (g_mq2Nav && Line)
+		g_mq2Nav->Plugin_OnIncomingChat(Line);
+	return false;
+}
+
 PLUGIN_API void OnAddSpawn(PSPAWNINFO pNewSpawn)
 {
 	if (g_mq2Nav)

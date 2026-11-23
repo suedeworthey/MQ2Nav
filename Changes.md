@@ -15,6 +15,9 @@ Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] 
 **Seek zones, ground items, heal anchors**
 `/nav seek add "<name>" radius=<n> [soft=<n>] [arc=back]`: with autonomy on, move into (and stay in) a zone around a spawn, e.g. a safe circle or behind the boss. Avoid rules always win. `type=ground` makes avoid/seek rules match ground items. MQ2Heals keeps escape spots in heal range of an emergency heal target when it can.
 
+**Chat triggers**
+`/nav trigger add "<chat text>" seek|avoid|enable|disable <rule> [for=<seconds>]`: switch a hazard rule when an emote or shout shows up, e.g. "stand in the circle now" / "get out of the circle". Supports `#*#` wildcards; `/nav trigger test` tries a line without the encounter.
+
 **Ledge drop links** (see [docs/drop-links.md](docs/drop-links.md))
 New *Drop* and *Drop (levitate)* connection areas in MeshGenerator: one-way shortcuts off ledges that are only taken when the fall is within `MaxSafeDropHeight` or while levitating.
 

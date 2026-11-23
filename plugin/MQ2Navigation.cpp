@@ -617,6 +617,12 @@ void MQ2NavigationPlugin::Plugin_OnAddGroundItem(PGROUNDITEM pGroundItem)
 	Get<HazardManager>()->OnAddGroundItem(pGroundItem);
 }
 
+void MQ2NavigationPlugin::Plugin_OnIncomingChat(const char* line)
+{
+	if (m_initialized && !gZoning)
+		Get<HazardManager>()->OnIncomingChat(line);
+}
+
 void MQ2NavigationPlugin::Plugin_OnRemoveGroundItem(PGROUNDITEM pGroundItem)
 {
 	if (m_initialized)
@@ -1000,7 +1006,8 @@ void MQ2NavigationPlugin::Command_Navigate(std::string_view line)
 	}
 
 	// parse /nav avoid ... and /nav hazard ...
-	if (!_stricmp(buffer, "avoid") || !_stricmp(buffer, "seek") || !_stricmp(buffer, "hazard") || !_stricmp(buffer, "hazards"))
+	if (!_stricmp(buffer, "avoid") || !_stricmp(buffer, "seek") || !_stricmp(buffer, "hazard") || !_stricmp(buffer, "hazards")
+		|| !_stricmp(buffer, "trigger") || !_stricmp(buffer, "triggers"))
 	{
 		Get<HazardManager>()->HandleCommand(mutableLine);
 		return;

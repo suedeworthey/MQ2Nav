@@ -347,6 +347,9 @@ void HazardManager::ClearInstances()
 
 void HazardManager::OnPulse()
 {
+	// timed trigger changes ending; this marks the snapshot dirty, picked up by the refresh below
+	ProcessReverts();
+
 	// the mover reads the snapshot published on the previous refresh
 	m_mover->OnPulse();
 
@@ -579,7 +582,10 @@ void HazardManager::ResolveRadii(Instance& inst, const HazardRule& rule, PlayerC
 	{
 		// outer: stay within; inner: but not closer than (0 = no inner limit)
 		hard = resolve(rule.hard, settings.hazard_seek_default_radius);
-		soft = std::clamp(resolve(rule.soft, 0.f), 0.f, hard * 0.9f);
+		soft = resolve(rule.soft, 0.f);
+
+		// an avoid rule flipped to seek by a trigger has an avoid-style soft (outside hard): no inner limit then
+		soft = soft >= hard ? 0.f : std::min(soft, hard * 0.9f);
 	}
 	else
 	{
@@ -1112,6 +1118,8 @@ bool HazardManager::RemoveRule(int id)
 
 	bool persisted = !it->transient;
 	m_rules.erase(it);
+	m_reverts.erase(std::remove_if(m_reverts.begin(), m_reverts.end(),
+		[id](const RuleRevert& r) { return r.ruleId == id; }), m_reverts.end());
 	m_instances.erase(std::remove_if(m_instances.begin(), m_instances.end(),
 		[id](const Instance& inst) { return inst.ruleId == id; }), m_instances.end());
 	m_dirty = true;
@@ -1152,6 +1160,7 @@ void HazardManager::ClearRules(bool transientOnly, const HazardMode* mode)
 
 	m_rules.clear();
 	m_instances.clear();
+	m_reverts.clear();
 	m_dirty = true;
 	m_overlayDirty = true;
 	SaveRules();
@@ -1166,6 +1175,15 @@ bool HazardManager::SetRuleEnabled(int id, bool enabled)
 			rule.enabled = enabled;
 			m_rescanRequested = true;
 			m_dirty = true;
+
+			// the user's choice is the new base: no trigger override, and a timed trigger reverts to this
+			rule.savedEnabled.reset();
+			for (RuleRevert& revert : m_reverts)
+			{
+				if (revert.ruleId == id)
+					revert.enabled = enabled;
+			}
+
 			if (!rule.transient)
 				SaveRules();
 			return true;
@@ -1222,12 +1240,363 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 }
 
 //----------------------------------------------------------------------------
+// triggers
+
+namespace {
+
+const char* TriggerActionName(HazardTriggerAction action)
+{
+	switch (action)
+	{
+	case HazardTriggerAction::Seek: return "seek";
+	case HazardTriggerAction::Avoid: return "avoid";
+	case HazardTriggerAction::Enable: return "enable";
+	case HazardTriggerAction::Disable: return "disable";
+	}
+	return "?";
+}
+
+bool ParseTriggerAction(std::string_view text, HazardTriggerAction& out)
+{
+	if (mq::ci_equals(text, "seek")) { out = HazardTriggerAction::Seek; return true; }
+	if (mq::ci_equals(text, "avoid")) { out = HazardTriggerAction::Avoid; return true; }
+	if (mq::ci_equals(text, "enable") || mq::ci_equals(text, "on")) { out = HazardTriggerAction::Enable; return true; }
+	if (mq::ci_equals(text, "disable") || mq::ci_equals(text, "off")) { out = HazardTriggerAction::Disable; return true; }
+	return false;
+}
+
+// Case-insensitive match with MQ-style #*# wildcards ("#*#feel the pull#*#"). Without any #*#, the
+// text only has to appear somewhere in the line.
+bool TriggerTextMatches(std::string_view pattern, std::string_view line)
+{
+	constexpr std::string_view wildcard = "#*#";
+
+	if (pattern.find(wildcard) == std::string_view::npos)
+		return mq::ci_find_substr(line, pattern) != -1;
+
+	std::vector<std::string_view> parts;
+	size_t start = 0;
+	for (size_t pos; (pos = pattern.find(wildcard, start)) != std::string_view::npos; start = pos + wildcard.size())
+		parts.push_back(pattern.substr(start, pos - start));
+	parts.push_back(pattern.substr(start));
+
+	const bool anchoredStart = !parts.front().empty();
+	const bool anchoredEnd = !parts.back().empty();
+
+	size_t cursor = 0;
+	for (size_t i = 0; i < parts.size(); ++i)
+	{
+		std::string_view part = parts[i];
+		if (part.empty())
+			continue;
+
+		if (i == 0 && anchoredStart)
+		{
+			if (!mq::ci_starts_with(line, part))
+				return false;
+			cursor = part.size();
+			continue;
+		}
+
+		if (i == parts.size() - 1 && anchoredEnd)
+		{
+			return line.size() >= cursor + part.size()
+				&& mq::ci_equals(line.substr(line.size() - part.size()), part);
+		}
+
+		int found = mq::ci_find_substr(line.substr(cursor), part);
+		if (found == -1)
+			return false;
+		cursor += found + part.size();
+	}
+	return true;
+}
+
+} // namespace
+
+bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std::string& error) const
+{
+	char line[MAX_STRING] = { 0 };
+	strncpy_s(line, args.data(), std::min(args.size(), sizeof(line) - 1));
+	char buffer[MAX_STRING] = { 0 };
+
+	HazardTrigger trigger;
+
+	GetArg(buffer, line, 1);
+	trigger.text = buffer;
+	if (trigger.text.empty())
+	{
+		error = "missing chat text";
+		return false;
+	}
+	if (trigger.text.find('|') != std::string::npos)
+	{
+		error = "chat text can't contain '|'";
+		return false;
+	}
+	{
+		std::string literal = trigger.text;
+		for (size_t pos; (pos = literal.find("#*#")) != std::string::npos;)
+			literal.erase(pos, 3);
+		if (literal.find_first_not_of(' ') == std::string::npos)
+		{
+			error = "chat text needs some text besides #*# (it would match every line)";
+			return false;
+		}
+	}
+
+	GetArg(buffer, line, 2);
+	if (!ParseTriggerAction(buffer, trigger.action))
+	{
+		error = fmt::format("unknown action '{}' (seek|avoid|enable|disable)", buffer);
+		return false;
+	}
+
+	GetArg(buffer, line, 3);
+	trigger.target = buffer;
+	if (trigger.target.empty() || trigger.target.find('|') != std::string::npos)
+	{
+		error = "missing rule id or name";
+		return false;
+	}
+
+	for (int idx = 4;; ++idx)
+	{
+		GetArg(buffer, line, idx);
+		if (!buffer[0])
+			break;
+
+		std::string_view arg{ buffer };
+		if (mq::ci_starts_with(arg, "for="))
+		{
+			trigger.seconds = GetFloatFromString(arg.substr(4), -1.f);
+			if (trigger.seconds <= 0.f)
+			{
+				error = fmt::format("bad duration '{}'", arg);
+				return false;
+			}
+		}
+		else
+		{
+			error = fmt::format("unknown option '{}'", arg);
+			return false;
+		}
+	}
+
+	out = trigger;
+	return true;
+}
+
+int HazardManager::AddTrigger(HazardTrigger trigger)
+{
+	trigger.id = m_nextTriggerId++;
+	m_triggers.push_back(trigger);
+	SaveRules();
+	return trigger.id;
+}
+
+bool HazardManager::RemoveTrigger(int id)
+{
+	auto it = std::find_if(m_triggers.begin(), m_triggers.end(), [id](const HazardTrigger& t) { return t.id == id; });
+	if (it == m_triggers.end())
+		return false;
+
+	m_triggers.erase(it);
+	SaveRules();
+	return true;
+}
+
+void HazardManager::ClearTriggers()
+{
+	m_triggers.clear();
+	SaveRules();
+}
+
+std::string HazardManager::DescribeTrigger(const HazardTrigger& trigger) const
+{
+	std::string text = fmt::format("\"{}\" {} ", trigger.text, TriggerActionName(trigger.action));
+	text += IsNumber(trigger.target.c_str()) ? trigger.target : fmt::format("\"{}\"", trigger.target);
+	if (trigger.seconds > 0.f)
+		text += fmt::format(" for={:g}", trigger.seconds);
+	return text;
+}
+
+int HazardManager::OnIncomingChat(std::string_view line)
+{
+	if (m_triggers.empty() || line.empty())
+		return 0;
+
+	int fired = 0;
+	for (const HazardTrigger& trigger : m_triggers)
+	{
+		if (TriggerTextMatches(trigger.text, line))
+		{
+			FireTrigger(trigger);
+			++fired;
+		}
+	}
+	return fired;
+}
+
+void HazardManager::ApplyRuleOverride(HazardRule& rule, std::optional<HazardMode> mode, std::optional<bool> enabled)
+{
+	// remember what the user configured, so saving the zone keeps it and we can put it back
+	if (mode && !rule.savedMode)
+		rule.savedMode = rule.mode;
+	if (enabled && !rule.savedEnabled)
+		rule.savedEnabled = rule.enabled;
+
+	if (mode)
+		SetRuleMode(rule.id, *mode);
+
+	if (enabled && rule.enabled != *enabled)
+	{
+		rule.enabled = *enabled;
+		m_rescanRequested = true;
+		m_dirty = true;
+		m_overlayDirty = true;
+	}
+
+	// back to what was configured: no override left
+	if (rule.savedMode && *rule.savedMode == rule.mode)
+		rule.savedMode.reset();
+	if (rule.savedEnabled && *rule.savedEnabled == rule.enabled)
+		rule.savedEnabled.reset();
+}
+
+void HazardManager::FireTrigger(const HazardTrigger& trigger)
+{
+	std::optional<HazardMode> mode;
+	std::optional<bool> enabled;
+	switch (trigger.action)
+	{
+	case HazardTriggerAction::Seek: mode = HazardMode::Seek; enabled = true; break;
+	case HazardTriggerAction::Avoid: mode = HazardMode::Avoid; enabled = true; break;
+	case HazardTriggerAction::Enable: enabled = true; break;
+	case HazardTriggerAction::Disable: enabled = false; break;
+	}
+
+	const bool byId = IsNumber(trigger.target.c_str());
+	const int targetId = byId ? GetIntFromString(trigger.target, 0) : 0;
+	int changed = 0;
+
+	for (HazardRule& rule : m_rules)
+	{
+		if (byId ? rule.id != targetId : !mq::ci_equals(rule.pattern, trigger.target))
+			continue;
+
+		// timed: remember the state before the first change, extend the deadline on repeats
+		if (trigger.seconds > 0.f)
+		{
+			auto at = clock::now() + std::chrono::milliseconds(static_cast<int>(trigger.seconds * 1000.f));
+			auto revert = std::find_if(m_reverts.begin(), m_reverts.end(),
+				[&](const RuleRevert& r) { return r.ruleId == rule.id; });
+			if (revert != m_reverts.end())
+				revert->at = at;
+			else
+				m_reverts.push_back({ rule.id, rule.mode, rule.enabled, at });
+		}
+		else
+		{
+			// a permanent change cancels a pending revert for this rule
+			m_reverts.erase(std::remove_if(m_reverts.begin(), m_reverts.end(),
+				[&](const RuleRevert& r) { return r.ruleId == rule.id; }), m_reverts.end());
+		}
+
+		ApplyRuleOverride(rule, mode, enabled);
+		++changed;
+	}
+
+	if (changed)
+	{
+		SPDLOG_INFO("Hazard trigger {}: {} \"{}\"{}", trigger.id, TriggerActionName(trigger.action), trigger.target,
+			trigger.seconds > 0.f ? fmt::format(" for {:g}s", trigger.seconds) : "");
+	}
+	else
+	{
+		SPDLOG_WARN("Hazard trigger {} fired, but no rule matches \"{}\"", trigger.id, trigger.target);
+	}
+}
+
+void HazardManager::ProcessReverts()
+{
+	if (m_reverts.empty())
+		return;
+
+	clock::time_point now = clock::now();
+	for (auto it = m_reverts.begin(); it != m_reverts.end();)
+	{
+		if (now < it->at)
+		{
+			++it;
+			continue;
+		}
+
+		RuleRevert revert = *it;
+		it = m_reverts.erase(it);
+
+		for (HazardRule& rule : m_rules)
+		{
+			if (rule.id == revert.ruleId)
+			{
+				ApplyRuleOverride(rule, revert.mode, revert.enabled);
+				SPDLOG_INFO("Hazard trigger timed out: rule {} is back to {}{}", rule.id,
+					revert.mode == HazardMode::Seek ? "seek" : "avoid", revert.enabled ? "" : " (disabled)");
+				break;
+			}
+		}
+	}
+}
+
+void HazardManager::PrintTriggers() const
+{
+	if (m_triggers.empty())
+	{
+		WriteChatf(PLUGIN_MSG "No hazard triggers for \ag%s\ax.", GetShortZone(m_zoneId));
+		return;
+	}
+
+	WriteChatf(PLUGIN_MSG "Hazard triggers for \ag%s\ax:", GetShortZone(m_zoneId));
+	for (const HazardTrigger& trigger : m_triggers)
+		WriteChatf(PLUGIN_MSG "  \at%d\ax: %s", trigger.id, DescribeTrigger(trigger).c_str());
+}
+
+//----------------------------------------------------------------------------
 // persistence: [Hazards:<shortzone>] RuleN=mode|pattern|type|hard|soft|arcCenter|arcWidth|inside|sticky|enabled
+//                                    TriggerN=action|target|seconds|text
+
+std::string HazardManager::SerializeTrigger(const HazardTrigger& trigger) const
+{
+	return fmt::format("{}|{}|{:g}|{}", TriggerActionName(trigger.action), trigger.target, trigger.seconds, trigger.text);
+}
+
+bool HazardManager::DeserializeTrigger(std::string_view data, HazardTrigger& out) const
+{
+	std::vector<std::string_view> parts = mq::split_view(data, '|');
+	if (parts.size() < 4)
+		return false;
+
+	HazardTrigger trigger;
+	if (!ParseTriggerAction(parts[0], trigger.action))
+		return false;
+	trigger.target = std::string(parts[1]);
+	trigger.seconds = std::max(0.f, GetFloatFromString(parts[2], 0.f));
+	trigger.text = std::string(parts[3]);
+	if (trigger.target.empty() || trigger.text.empty())
+		return false;
+
+	out = trigger;
+	return true;
+}
 
 std::string HazardManager::SerializeRule(const HazardRule& rule) const
 {
+	// a trigger's temporary change isn't saved: write what the user configured
+	const HazardMode mode = rule.savedMode.value_or(rule.mode);
+	const bool enabled = rule.savedEnabled.value_or(rule.enabled);
+
 	return fmt::format("{}|{}|{}|{}|{}|{:g}|{:g}|{}|{}|{}",
-		rule.mode == HazardMode::Avoid ? "avoid" : "seek",
+		mode == HazardMode::Avoid ? "avoid" : "seek",
 		rule.pattern,
 		rule.groundItem ? "ground" : SpawnTypeToString(rule.spawnType),
 		RadiusToString(rule.hard),
@@ -1236,7 +1605,7 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 		rule.arcWidthDeg,
 		rule.inside == HazardInsideAction::Hold ? "hold" : "flee",
 		rule.sticky ? 1 : 0,
-		rule.enabled ? 1 : 0);
+		enabled ? 1 : 0);
 }
 
 bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) const
@@ -1275,6 +1644,9 @@ void HazardManager::LoadRules(int zoneId)
 	m_zoneId = zoneId;
 	m_rules.clear();
 	m_nextRuleId = 1;
+	m_triggers.clear();
+	m_nextTriggerId = 1;
+	m_reverts.clear();
 	m_rescanRequested = true;
 	m_dirty = true;
 	m_autonomy = false;
@@ -1301,6 +1673,21 @@ void HazardManager::LoadRules(int zoneId)
 			continue;
 		}
 
+		if (!_strnicmp(key, "Trigger", 7))
+		{
+			HazardTrigger trigger;
+			if (DeserializeTrigger(value, trigger))
+			{
+				trigger.id = m_nextTriggerId++;
+				m_triggers.push_back(trigger);
+			}
+			else
+			{
+				SPDLOG_WARN("Hazard: ignoring invalid trigger {}={} in [{}]", key, value, section);
+			}
+			continue;
+		}
+
 		HazardRule rule;
 		if (DeserializeRule(value, rule))
 		{
@@ -1313,10 +1700,10 @@ void HazardManager::LoadRules(int zoneId)
 		}
 	}
 
-	if (!m_rules.empty())
+	if (!m_rules.empty() || !m_triggers.empty())
 	{
-		SPDLOG_INFO("Loaded {} hazard rule(s) for {}{}", m_rules.size(), GetShortZone(zoneId),
-			m_autonomy ? " (autonomy on)" : "");
+		SPDLOG_INFO("Loaded {} hazard rule(s) and {} trigger(s) for {}{}", m_rules.size(), m_triggers.size(),
+			GetShortZone(zoneId), m_autonomy ? " (autonomy on)" : "");
 	}
 }
 
@@ -1341,6 +1728,13 @@ void HazardManager::SaveRules()
 		if (rule.transient)
 			continue;
 		data += fmt::format("Rule{}={}", n++, SerializeRule(rule));
+		data.push_back('\0');
+	}
+
+	n = 1;
+	for (const HazardTrigger& trigger : m_triggers)
+	{
+		data += fmt::format("Trigger{}={}", n++, SerializeTrigger(trigger));
 		data.push_back('\0');
 	}
 
@@ -1424,6 +1818,8 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard)");
+	WriteChatf(PLUGIN_MSG "\ag/nav trigger list\ax, \ag/nav trigger remove <id>\ax, \ag/nav trigger clear\ax, \ag/nav trigger test \"<line>\"\ax");
 	WriteChatf(PLUGIN_MSG "  Navigation option \aynoavoid\ax ignores hazards for one command.");
 }
 
@@ -1512,6 +1908,75 @@ bool HazardManager::HandleCommand(const char* line)
 		if (!_stricmp(sub, "list") || !sub[0])
 		{
 			PrintRules(mode);
+			return true;
+		}
+
+		HazardHelp();
+		return true;
+	}
+
+	if (!_stricmp(cmd, "trigger") || !_stricmp(cmd, "triggers"))
+	{
+		if (!_stricmp(sub, "add"))
+		{
+			const char* rest = GetNextArg(mutableLine, 2);
+			HazardTrigger trigger;
+			std::string error;
+			if (!ParseTrigger(rest ? rest : "", trigger, error))
+			{
+				SPDLOG_ERROR("Invalid trigger: {}", error);
+				HazardHelp();
+				return true;
+			}
+
+			int id = AddTrigger(trigger);
+			SPDLOG_INFO("Added hazard trigger {}: {}", id, DescribeTrigger(trigger));
+
+			const bool byId = IsNumber(trigger.target.c_str());
+			const int targetId = byId ? GetIntFromString(trigger.target, 0) : 0;
+			bool found = std::any_of(m_rules.begin(), m_rules.end(), [&](const HazardRule& r) {
+				return byId ? r.id == targetId : mq::ci_equals(r.pattern, trigger.target);
+			});
+			if (!found)
+				SPDLOG_WARN("No rule matches \"{}\" yet; the trigger does nothing until one does", trigger.target);
+			if (byId)
+				SPDLOG_INFO("Rule ids can change when rules are removed; a \"name\" target is safer");
+			return true;
+		}
+
+		if (!_stricmp(sub, "remove") || !_stricmp(sub, "delete"))
+		{
+			if (!IsNumber(arg))
+				SPDLOG_ERROR("Usage: /nav trigger remove <id>");
+			else if (RemoveTrigger(GetIntFromString(arg, 0)))
+				SPDLOG_INFO("Removed hazard trigger {}", arg);
+			else
+				SPDLOG_ERROR("No hazard trigger with id {}", arg);
+			return true;
+		}
+
+		if (!_stricmp(sub, "clear"))
+		{
+			ClearTriggers();
+			SPDLOG_INFO("Cleared hazard triggers for {}", GetShortZone(m_zoneId));
+			return true;
+		}
+
+		if (!_stricmp(sub, "test"))
+		{
+			if (!arg[0])
+			{
+				SPDLOG_ERROR("Usage: /nav trigger test \"<chat line>\"");
+				return true;
+			}
+			int fired = OnIncomingChat(arg);
+			SPDLOG_INFO("Trigger test: {} trigger(s) fired", fired);
+			return true;
+		}
+
+		if (!_stricmp(sub, "list") || !sub[0])
+		{
+			PrintTriggers();
 			return true;
 		}
 
@@ -1661,6 +2126,34 @@ void HazardManager::DebugUI()
 
 	if (removeId)
 		RemoveRule(removeId);
+
+	if (ImGui::TreeNode("Triggers"))
+	{
+		int removeTrigger = 0;
+		if (m_triggers.empty())
+			ImGui::TextDisabled("No triggers. /nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule>");
+
+		for (const HazardTrigger& trigger : m_triggers)
+		{
+			ImGui::PushID(trigger.id);
+			if (ImGui::SmallButton("Remove"))
+				removeTrigger = trigger.id;
+			ImGui::SameLine();
+			ImGui::Text("%d: %s", trigger.id, DescribeTrigger(trigger).c_str());
+			ImGui::PopID();
+		}
+
+		for (const RuleRevert& revert : m_reverts)
+		{
+			auto left = std::chrono::duration_cast<std::chrono::milliseconds>(revert.at - clock::now()).count();
+			ImGui::TextColored(ImVec4(1.f, 0.8f, 0.3f, 1.f), "Rule %d reverts in %.1fs", revert.ruleId,
+				std::max<long long>(0, left) / 1000.f);
+		}
+
+		if (removeTrigger)
+			RemoveTrigger(removeTrigger);
+		ImGui::TreePop();
+	}
 
 	if (!m_instances.empty() && ImGui::TreeNode("Tracked spawns"))
 	{

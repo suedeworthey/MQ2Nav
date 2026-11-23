@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -58,7 +59,23 @@ struct HazardRule
 	bool enabled = true;
 	bool transient = false;              // added through the API without persisting
 
+	// set while a trigger has changed mode/enabled: the values to save (and restore) instead
+	std::optional<HazardMode> savedMode;
+	std::optional<bool> savedEnabled;
+
 	bool IsFullCircle() const { return arcWidthDeg >= 359.9f; }
+};
+
+// What a trigger does to its rule(s) when its chat text is seen.
+enum class HazardTriggerAction : uint8_t { Seek, Avoid, Enable, Disable };
+
+struct HazardTrigger
+{
+	int id = 0;
+	std::string text;                    // chat text; #*# is a wildcard, otherwise "contains"
+	HazardTriggerAction action = HazardTriggerAction::Avoid;
+	std::string target;                  // rule id, or rule name (exact, case-insensitive)
+	float seconds = 0.f;                 // > 0: undo after this long
 };
 
 // One hazard in a published snapshot. Seek entries never affect pathing; only the mover uses them.
@@ -143,6 +160,19 @@ public:
 	std::string DescribeRule(const HazardRule& rule) const;
 
 	//------------------------------------------------------------------------
+	// triggers: chat text that changes rules (persisted per zone)
+
+	// parse "\"<text>\" seek|avoid|enable|disable <rule id|\"name\"> [for=<seconds>]"
+	bool ParseTrigger(std::string_view args, HazardTrigger& out, std::string& error) const;
+	int AddTrigger(HazardTrigger trigger);
+	bool RemoveTrigger(int id);
+	void ClearTriggers();
+	std::string DescribeTrigger(const HazardTrigger& trigger) const;
+
+	// a chat line arrived (also used by /nav trigger test); returns how many triggers fired
+	int OnIncomingChat(std::string_view line);
+
+	//------------------------------------------------------------------------
 	// pathing
 
 	// null when there are no hazards
@@ -225,6 +255,13 @@ private:
 	void SaveRules();
 	std::string SerializeRule(const HazardRule& rule) const;
 	bool DeserializeRule(std::string_view data, HazardRule& out) const;
+	std::string SerializeTrigger(const HazardTrigger& trigger) const;
+	bool DeserializeTrigger(std::string_view data, HazardTrigger& out) const;
+
+	void FireTrigger(const HazardTrigger& trigger);
+	void ApplyRuleOverride(HazardRule& rule, std::optional<HazardMode> mode, std::optional<bool> enabled);
+	void ProcessReverts();
+	void PrintTriggers() const;
 
 	void PrintRules(HazardMode mode) const;
 	void PrintStatus() const;
@@ -234,6 +271,19 @@ private:
 	std::vector<HazardRule> m_rules;
 	int m_nextRuleId = 1;
 	int m_zoneId = -1;
+
+	std::vector<HazardTrigger> m_triggers;
+	int m_nextTriggerId = 1;
+
+	// trigger changes with for=N: what to put back, and when
+	struct RuleRevert
+	{
+		int ruleId;
+		HazardMode mode;
+		bool enabled;
+		std::chrono::steady_clock::time_point at;
+	};
+	std::vector<RuleRevert> m_reverts;
 
 	std::vector<Instance> m_instances;
 	bool m_dirty = true;             // snapshot needs a rebuild

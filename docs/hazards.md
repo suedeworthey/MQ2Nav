@@ -170,6 +170,36 @@ It never fights you:
 !!! danger "Instant-death mechanics"
     The reaction delay also applies to auras that kill instantly. For those, lower the delay: `/nav ini HazardReactionMinMs 0` and `/nav ini HazardReactionMaxMs 200`.
 
+## Triggers
+
+Many mechanics are announced in chat: an emote says the aura is safe now, a shout says get out. A **trigger** watches chat for a line and changes a rule when it appears:
+
+```eqcommand
+/nav avoid add "Ritual Circle" hard=12
+/nav trigger add "#*#draws power from the circle#*#" seek "Ritual Circle" for=20
+/nav trigger add "#*#the circle erupts#*#" avoid "Ritual Circle"
+/nav hazard on
+```
+
+Here the circle is normally avoided. When the first emote shows up it becomes a seek zone for 20 seconds, so autonomy walks you into it; afterwards (or when the eruption emote shows up first) it's an avoid hazard again and autonomy walks you out.
+
+| Action | Effect on the rule |
+|---|---|
+| `seek` | Becomes a seek rule (and is enabled) |
+| `avoid` | Becomes an avoid rule (and is enabled) |
+| `enable` | Turned on, mode unchanged |
+| `disable` | Turned off: not tracked, doesn't affect paths |
+
+* **Matching** is case-insensitive. Without wildcards, the text only has to appear somewhere in the line. `#*#` matches anything: `"Vulak shouts#*#"` must start the line, `"#*#run!"` must end it, `"#*#the circle#*#erupts#*#"` needs both parts in that order.
+* **Target:** a rule's name in quotes (all rules with exactly that name, any mode) or its id. Prefer the name: ids are renumbered when rules are removed and the zone is reloaded.
+* **`for=<seconds>`:** undo the change after that long. Firing again while it's active restarts the timer. Without `for=`, the change lasts until another trigger changes it back or you zone.
+* A trigger's change is **not saved**: the rule keeps its configured mode and enabled state in the INI, so it starts out that way the next time you zone in. Enabling or disabling the rule yourself makes your choice the configured state.
+* The change applies within one pulse: paths recalculate and autonomy reacts (after its usual reaction time).
+
+Triggers only see real chat (emotes, shouts, says, tells, system messages), not `/echo` output. To test in a safe zone, use `/say` with the trigger text, or `/nav trigger test "<line>"`, which runs a line through the triggers as if it had come from chat.
+
+Triggers are saved per zone with the rules (see [Saved rules](#saved-rules)). Manage them with [/nav trigger](cmd-nav-trigger.md) or under **Triggers** in the Hazards panel.
+
 ## The Hazards panel
 
 **Tools tab → Hazards** in the MQ2Nav window (`/nav ui`):
@@ -178,7 +208,7 @@ It never fights you:
 * Snapshot stats (hazards, navmesh polygons affected, rebuild time) and whether you're inside a hazard right now.
 * Autonomy on/off, mover state, tuning, the pause commands, and the escape points considered last time with their scores.
 * **Avoid current target**: adds a rule for your target's name with default radii.
-* The rule table (enable, remove), tracked spawns with distances, and pathing tuning.
+* The rule table (enable, remove), triggers (with any timed changes still running), tracked spawns with distances, and pathing tuning.
 
 ## Settings
 
@@ -236,16 +266,17 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
 
 ### Saved rules
 
-Rules and the autonomy switch are stored per zone in `MQ2Nav.ini`:
+Rules, triggers and the autonomy switch are stored per zone in `MQ2Nav.ini`:
 
 ```ini
 [Hazards:sseru]
 Autonomy=1
 Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1
 Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1
+Trigger1=seek|Ritual Circle|20|#*#draws power from the circle#*#
 ```
 
-Fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
+Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled. Trigger fields: action, target rule, seconds (0 = permanent), chat text. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
 
 ## Limits and troubleshooting
 
@@ -257,6 +288,6 @@ Fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (
 
 ## See also
 
-* [/nav avoid](cmd-nav-avoid.md), [/nav seek](cmd-nav-seek.md), [/nav hazard](cmd-nav-hazard.md)
+* [/nav avoid](cmd-nav-avoid.md), [/nav seek](cmd-nav-seek.md), [/nav trigger](cmd-nav-trigger.md), [/nav hazard](cmd-nav-hazard.md)
 * [Ledge drop links](drop-links.md)
 * [Hazard API for plugin authors](api-hazards.md)

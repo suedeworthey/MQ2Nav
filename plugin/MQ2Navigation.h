@@ -170,6 +170,7 @@ public:
 	void Plugin_SetGameState(DWORD GameState);
 	void Plugin_OnAddGroundItem(PGROUNDITEM pGroundItem);
 	void Plugin_OnRemoveGroundItem(PGROUNDITEM pGroundItem);
+	void Plugin_OnIncomingChat(const char* line);
 	void Plugin_OnAddSpawn(PSPAWNINFO pSpawn);
 	void Plugin_OnRemoveSpawn(PSPAWNINFO pSpawn);
 	void Plugin_OnUpdateImGui();
