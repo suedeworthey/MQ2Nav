@@ -24,9 +24,6 @@ bool hazardsSupported = nav::NavSupportsAPIVersion(2);  // rules, autonomy, IsHa
 bool anchorsSupported = nav::NavSupportsAPIVersion(3);  // RequestHazardAnchor / ClearHazardAnchor
 ```
 
-!!! warning "Rebuild observers"
-    The version check covers the NavAPI methods only. `NavigationOptions` gained `searchRadius` / `searchOrigin` in the middle of the struct, which moves `logLevel` and everything after it in `NavCommandState` (including `tag`). A plugin that registers an observer and reads the command state must be rebuilt against this `PluginAPI.h`; a version check can't detect an old build.
-
 `NavSupportsAPIVersion` calls the `GetNavAPIVersion` export. The interface pointer dies with MQ2Nav, so clear it when MQ2Nav unloads and re-check after it loads again:
 
 ```cpp
@@ -77,4 +74,4 @@ Around these you'll also see the usual `NavCanceled` for an interrupted command,
 
 ## Data layout note
 
-`NavigationOptions` gained `searchRadius` and `searchOrigin` in this version, which changes the layout of `NavCommandState`. Plugins that read observer command state must be rebuilt against this `PluginAPI.h`.
+`NavigationOptions` and `NavCommandState` are unchanged: new options (`noavoid`, `searchradius`, `searchorigin`) are kept internally, so observers built against an older `PluginAPI.h` keep working.

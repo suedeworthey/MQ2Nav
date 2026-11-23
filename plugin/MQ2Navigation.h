@@ -86,6 +86,8 @@ struct NavigationArguments
 {
 	std::string tag;
 	bool avoidHazards = true;      // "noavoid" option
+	int searchRadius = 0;          // "searchradius=" option
+	glm::vec3 searchOrigin{ 0.f }; // "searchorigin=" option (navmesh coordinates)
 };
 
 struct DestinationInfo
@@ -108,6 +110,11 @@ struct DestinationInfo
 	// respect hazard rules (/nav avoid). Kept here rather than in NavigationOptions so the public
 	// NavCommandState layout doesn't change.
 	bool avoidHazards = true;
+
+	// searchradius/searchorigin: the path may only use navmesh polygons within searchRadius (2D) of
+	// searchOrigin (navmesh coordinates). Also kept out of the public NavigationOptions (see above).
+	int searchRadius = 0;
+	glm::vec3 searchOrigin{ 0.f };
 
 	bool valid = false;
 };

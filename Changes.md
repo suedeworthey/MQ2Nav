@@ -28,7 +28,7 @@ Restrict a path to navmesh within a radius of a point, e.g. to keep pulls inside
 
 * `NavAPI` gained hazard methods (check `nav::NavSupportsAPIVersion(2)` before using them), hazard anchors (version 3) and the `HazardMoveStarted` / `HazardMoveFinished` observer events. See [docs/api-hazards.md](docs/api-hazards.md).
 * `NavFailed` is now also sent when a hazard blocks an active path.
-* `NavigationOptions` gained `searchRadius` / `searchOrigin`; plugins that read `NavCommandState` must be rebuilt.
+* `NavigationOptions` / `NavCommandState` layouts are unchanged (new options are kept internally), so existing observers keep working.
 
 1.3.0
 -----

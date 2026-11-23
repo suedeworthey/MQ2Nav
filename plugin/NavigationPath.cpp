@@ -387,8 +387,8 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 	// Apply (or clear, when searchRadius is 0) the radius restriction for this destination
 	if (m_destinationInfo)
 	{
-		m_filter.SetSearchOrigin(m_destinationInfo->options.searchOrigin);
-		m_filter.SetSearchRadius(m_destinationInfo->options.searchRadius);
+		m_filter.SetSearchOrigin(m_destinationInfo->searchOrigin);
+		m_filter.SetSearchRadius(m_destinationInfo->searchRadius);
 	}
 
 	// Hazards. The start lookup ignores them so the player can always be located, even while standing

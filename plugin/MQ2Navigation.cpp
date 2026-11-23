@@ -1534,6 +1534,8 @@ std::shared_ptr<DestinationInfo> MQ2NavigationPlugin::ParseDestination(std::stri
 
 		result->tag = std::move(args.tag);
 		result->avoidHazards = args.avoidHazards;
+		result->searchRadius = args.searchRadius;
+		result->searchOrigin = args.searchOrigin;
 	}
 
 	return result;
@@ -1873,11 +1875,11 @@ void MQ2NavigationPlugin::ParseOptions(std::string_view line, int idx, Navigatio
 			{
 				args->tag = value;
 			}
-			else if (key == "searchradius")
+			else if (args && key == "searchradius")
 			{
-				options.searchRadius = GetIntFromString(value, 0);
+				args->searchRadius = GetIntFromString(value, 0);
 			}
-			else if (key == "searchorigin")
+			else if (args && key == "searchorigin")
 			{
 				// Same order as /nav loc and EQ's /loc output: "y x [z]" (quote it: searchorigin="y x z").
 				// Stored in navmesh coordinates: (EQ X, height, EQ Y).
@@ -1888,7 +1890,7 @@ void MQ2NavigationPlugin::ParseOptions(std::string_view line, int idx, Navigatio
 					const float eqX = GetFloatFromString(parts[1], 0);
 					const float eqZ = parts.size() == 3 ? GetFloatFromString(parts[2], 0)
 						: (pLocalPlayer ? pLocalPlayer->FloorHeight : 0.f);
-					options.searchOrigin = { eqX, eqZ, eqY };
+					args->searchOrigin = { eqX, eqZ, eqY };
 					haveSearchOrigin = true;
 				}
 				else
@@ -1906,9 +1908,9 @@ void MQ2NavigationPlugin::ParseOptions(std::string_view line, int idx, Navigatio
 	}
 
 	// searchradius without searchorigin: centre the radius on the player's current position
-	if (options.searchRadius > 0 && !haveSearchOrigin && pLocalPlayer)
+	if (args && args->searchRadius > 0 && !haveSearchOrigin && pLocalPlayer)
 	{
-		options.searchOrigin = { pLocalPlayer->X, pLocalPlayer->FloorHeight, pLocalPlayer->Y };
+		args->searchOrigin = { pLocalPlayer->X, pLocalPlayer->FloorHeight, pLocalPlayer->Y };
 	}
 }
 
