@@ -12,6 +12,9 @@ Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] 
 **Hazard autonomy**
 `/nav hazard on` makes MQ2Nav walk you out of a hazard on its own, after a human-like reaction time and to a varied spot. Stick, follow, a running macro and the CWTN class plugin are paused while moving, and the interrupted `/nav` command resumes afterwards.
 
+**Seek zones, ground items, heal anchors**
+`/nav seek add "<name>" radius=<n> [soft=<n>] [arc=back]`: with autonomy on, move into (and stay in) a zone around a spawn, e.g. a safe circle or behind the boss. Avoid rules always win. `type=ground` makes avoid/seek rules match ground items. MQ2Heals keeps escape spots in heal range of an emergency heal target when it can.
+
 **Ledge drop links** (see [docs/drop-links.md](docs/drop-links.md))
 New *Drop* and *Drop (levitate)* connection areas in MeshGenerator: one-way shortcuts off ledges that are only taken when the fall is within `MaxSafeDropHeight` or while levitating.
 
@@ -20,7 +23,7 @@ Restrict a path to navmesh within a radius of a point, e.g. to keep pulls inside
 
 ### Plugin API
 
-* `NavAPI` gained hazard methods (check `nav::NavSupportsAPIVersion(2)` before using them) and the `HazardMoveStarted` / `HazardMoveFinished` observer events. See [docs/api-hazards.md](docs/api-hazards.md).
+* `NavAPI` gained hazard methods (check `nav::NavSupportsAPIVersion(2)` before using them), hazard anchors (version 3) and the `HazardMoveStarted` / `HazardMoveFinished` observer events. See [docs/api-hazards.md](docs/api-hazards.md).
 * `NavFailed` is now also sent when a hazard blocks an active path.
 * `NavigationOptions` gained `searchRadius` / `searchOrigin`; plugins that read `NavCommandState` must be rebuilt.
 

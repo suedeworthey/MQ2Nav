@@ -20,7 +20,8 @@ Path queries such as `GetPathLength` and `IsDestinationReachable` already respec
 The hazard methods were added after the original interface. Calling one on an MQ2Nav build that doesn't have it would crash, so check once:
 
 ```cpp
-bool hazardsSupported = nav::NavSupportsAPIVersion(2);
+bool hazardsSupported = nav::NavSupportsAPIVersion(2);  // rules, autonomy, IsHazardMoveActive
+bool anchorsSupported = nav::NavSupportsAPIVersion(3);  // RequestHazardAnchor / ClearHazardAnchor
 ```
 
 `NavSupportsAPIVersion` calls the `GetNavAPIVersion` export. The interface pointer dies with MQ2Nav, so clear it when MQ2Nav unloads and re-check after it loads again:
@@ -37,7 +38,7 @@ PLUGIN_API void OnUnloadPlugin(const char* name)
 
 | Method | Description |
 |---|---|
-| `int AddHazardRule(std::string_view spec, bool persist)` | Adds an avoid rule. `spec` takes the same arguments as `/nav avoid add`, e.g. `"\"a swirling void\" type=untargetable hard=15 soft=25"`. `persist=false` keeps it out of the INI (gone on zone change or unload). Returns the rule id, or -1 if the spec is invalid. |
+| `int AddHazardRule(std::string_view spec, bool persist)` | Adds a rule. `spec` takes the same arguments as `/nav avoid add`, e.g. `"\"a swirling void\" type=untargetable hard=15 soft=25"`; start it with `seek ` for a seek rule (`"seek \"Ritual Circle\" radius=12"`). `persist=false` keeps it out of the INI (gone on zone change or unload). Returns the rule id, or -1 if the spec is invalid. |
 | `bool RemoveHazardRule(int ruleId)` | Removes a rule. |
 | `void ClearHazardRules()` | Removes the non-persisted rules added through the API. The user's own rules stay. |
 | `int GetHazardRuleCount()` | Rules in the current zone. |
@@ -45,7 +46,9 @@ PLUGIN_API void OnUnloadPlugin(const char* name)
 | `bool IsPlayerInsideHazard()` | Inside any hard radius right now. |
 | `float GetHazardDistance(const glm::vec3& eqPos)` | 2D distance from an EQ `(x, y, z)` to the nearest hard radius: `< 0` inside, `FLT_MAX` if none nearby. |
 | `void SetHazardAutonomy(bool)`, `bool IsHazardAutonomyEnabled()` | Autonomy for the current zone (saved). |
-| `bool IsHazardMoveActive()` | MQ2Nav is moving the character out of a hazard right now. |
+| `bool IsHazardMoveActive()` | MQ2Nav is moving the character out of a hazard (or into a seek zone) right now. |
+| `int RequestHazardAnchor(uint32_t spawnId, float radius, uint32_t ttlMs)` | *(v3)* Prefer autonomous escape spots within `radius` of a spawn for `ttlMs`. Hazards still win. Calling again for the same spawn refreshes it. Returns an anchor id. MQ2Heals uses this to stay in range of an emergency heal target. |
+| `void ClearHazardAnchor(int anchorId)` | *(v3)* Remove an anchor before it expires. |
 
 ## Staying out of the way during autonomous moves
 

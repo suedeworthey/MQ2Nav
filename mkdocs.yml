@@ -20,6 +20,7 @@ nav:
   - Hazard avoidance: hazards.md
   - Commands:
       - /nav avoid: cmd-nav-avoid.md
+      - /nav seek: cmd-nav-seek.md
       - /nav hazard: cmd-nav-hazard.md
   - Ledge drop links: drop-links.md
   - Plugin API (hazards): api-hazards.md

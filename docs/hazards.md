@@ -33,7 +33,7 @@ After a short, random reaction time you'll walk out to a spot between the red an
 A **rule** says what to avoid; every spawn in the zone that matches it is **tracked** as a hazard.
 
 * **Name:** a case-insensitive part of the spawn's name. `"swirling void"` matches *a swirling void* and *a_swirling_void00*. Every matching spawn is tracked, not just the nearest one. You are never matched.
-* **Type** (optional): only match spawns of that type, e.g. `type=untargetable` for emitters or `type=npc`.
+* **Type** (optional): only match spawns of that type, e.g. `type=untargetable` for emitters or `type=npc`. `type=ground` matches **ground items** instead (objects lying on the ground), by their actor name or the name shown for them.
 * Rules are saved per zone and load automatically when you zone in.
 
 Tracked spawns are updated five times a second (positions, facing) and the zone is rescanned every second for new matches. A spawn is dropped when it despawns. If its spawn ID is reused by a different spawn, the old entry is dropped and the new spawn is matched from scratch.
@@ -77,6 +77,27 @@ What happens if a hazard spawns on you, or moves onto you:
 
 * `inside=flee` (default): paths may cross this hazard to get out of it, by the shortest way. They still never enter any *other* hazard.
 * `inside=hold`: this hazard stays a hard wall even while you stand in it, so nav refuses to move. Use it for mechanics where moving is what triggers the damage.
+
+### Seek zones
+
+Some mechanics are the opposite: stand *in* something (a safe circle, behind the boss). A **seek** rule describes that place:
+
+```eqcommand
+/nav seek add "Ritual Circle" radius=12
+/nav seek add "Vulak" radius=25 soft=15 arc=back
+```
+
+* `radius` (default 10): stay within this distance of the spawn. `rampage` works here too.
+* `soft` (optional): but not closer than this. With `radius=25 soft=15 arc=back` you stand 15 to 25 behind Vulak, out of his melee.
+* `arc` turns with the spawn, so "behind" stays behind as he turns.
+* Being inside any one matching spawn's zone satisfies the rule.
+
+Seek zones are shown in green (pale green for the inner `soft` limit). They don't change paths at all; they only matter with **autonomy** on. After you've been outside a seek zone for half a second (`HazardSeekGraceMs`), nav moves you to a varied spot inside it, after the usual reaction time. If the zone moves or turns on the way, it picks a new spot.
+
+Avoid rules always take priority:
+
+* Nav never walks into an avoid hazard to reach a seek zone, and leaves the seek move if one lands on you.
+* When nav escapes an avoid hazard, spots that are also inside a seek zone are strongly preferred, so "stay in the aura, dodge the add" works.
 
 ### What respects hazards
 
@@ -141,6 +162,8 @@ It never fights you:
 
 **MQ2AFNuke** and **MQ2Heals** recognise autonomous moves directly. While one is in progress they don't pull, stick, chase, navigate or start casts. They pick up where they left off afterwards.
 
+**Staying in heal range.** When someone is below 30% health and MQ2Heals is trying to heal them, it asks nav to keep escape spots within 80 of that player (an *anchor*). If such a spot is safe, nav picks it. If not, you get out anyway and they take the hit. Other plugins can request anchors through the [API](api-hazards.md).
+
 !!! danger "Instant-death mechanics"
     The reaction delay also applies to auras that kill instantly. For those, lower the delay: `/nav ini HazardReactionMinMs 0` and `/nav ini HazardReactionMaxMs 200`.
 
@@ -165,6 +188,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardDefaultHard` | 15 | Hard radius when a rule doesn't give one |
     | `HazardDefaultSoft` | 25 | Soft radius when a rule doesn't give one |
     | `HazardRampageMargin` | 5 | Added to melee range for `rampage` radii |
+    | `HazardSeekDefaultRadius` | 10 | Seek radius when a rule doesn't give one |
     | `HazardSoftCostMult` | 6 | Strongest penalty in the soft ring (near the hard radius) |
     | `HazardBoundaryCostMult` | 3 | Penalty for navmesh polygons touching a hard radius |
     | `HazardInsideCostMult` | 20 | Penalty for crossing the hazard you're leaving |
@@ -188,6 +212,8 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardCandidateCount` | 12 | Escape points considered |
     | `HazardCandidateRandomWeight` | 0.15 | How much randomness goes into the choice |
     | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |
+    | `HazardAnchorWeight` | 1000 | How strongly spots near an anchor (heal target) are preferred |
+    | `HazardSeekGraceMs` | 500 | How long you may be outside a seek zone before nav moves you back |
     | `HazardMoveTimeoutMs` | 15000 | Give up on a move that hasn't arrived by then |
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
     | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
@@ -216,7 +242,7 @@ Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1
 Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1
 ```
 
-Fields: mode, name, type, hard, soft, arc center, arc width, inside, sticky, enabled. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
+Fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
 
 ## Limits and troubleshooting
 
@@ -228,6 +254,6 @@ Fields: mode, name, type, hard, soft, arc center, arc width, inside, sticky, ena
 
 ## See also
 
-* [/nav avoid](cmd-nav-avoid.md), [/nav hazard](cmd-nav-hazard.md)
+* [/nav avoid](cmd-nav-avoid.md), [/nav seek](cmd-nav-seek.md), [/nav hazard](cmd-nav-hazard.md)
 * [Ledge drop links](drop-links.md)
 * [Hazard API for plugin authors](api-hazards.md)

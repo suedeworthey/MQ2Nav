@@ -28,7 +28,7 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 | Option | Description |
 |---|---|
 | `add "<name>"` | Avoid every spawn whose name contains `<name>` (case-insensitive). Quote names with spaces. |
-| `type=<type>` | Only match this spawn type: `any` (default), `npc`, `pc`, `pet`, `mercenary`, `untargetable`, `aura`, `object`, `chest`, `trap`, `trigger`, `timer`, `banner`, `campfire`, `corpse`, `mount`, `flyer`, `item`. |
+| `type=<type>` | Only match this spawn type: `any` (default), `npc`, `pc`, `pet`, `mercenary`, `untargetable`, `aura`, `object`, `chest`, `trap`, `trigger`, `timer`, `banner`, `campfire`, `corpse`, `mount`, `flyer`, `item`. `type=ground` matches ground items instead of spawns. |
 | `hard=<n>` | Never enter this radius. Default 15. `radius=` is the same. `rampage` = your melee range to the spawn + 5. |
 | `soft=<n>` | Stay outside this radius when reasonable. Default: hard + 10. |
 | `arc=<arc>` | Only part of the circle, relative to the spawn's facing: `front`, `back`, `left`, `right` (90° each), `full`, or `<center>,<width>` in degrees (`180` = behind). |
@@ -38,8 +38,8 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 | `sticky=off` | Stop tracking it when it no longer matches. |
 | `remove <id>` | Remove a rule by the id shown in `list`. `remove "<name>"` removes every rule with that exact name. |
 | `enable` / `disable <id>` | Turn a rule on or off without deleting it. |
-| `list` | Rules for this zone and the spawns each one tracks, with distance, `[INSIDE]` and `[renamed]`. |
-| `clear` | Remove every rule for this zone. |
+| `list` | Avoid rules for this zone and the spawns each one tracks, with distance, `[INSIDE]` and `[renamed]`. |
+| `clear` | Remove every avoid rule for this zone (seek rules stay). |
 | `help` | Shows the hazard commands. |
 
 Rules are saved per zone in `MQ2Nav.ini`.

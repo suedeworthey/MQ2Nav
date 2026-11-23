@@ -27,7 +27,7 @@ class RenderGroup;
 class dtNavMeshQuery;
 class HazardMover;
 namespace nav { class MapCircle; }
-namespace eqlib { class PlayerClient; }
+namespace eqlib { class PlayerClient; class EQGroundItem; }
 
 //----------------------------------------------------------------------------
 
@@ -45,8 +45,12 @@ struct HazardRule
 	HazardMode mode = HazardMode::Avoid;
 	std::string pattern;                 // case-insensitive substring of Name or DisplayedName
 	int spawnType = -1;                  // eSpawnType, -1 = any
-	float hard = kHazardRadiusDefault;   // never enter
-	float soft = kHazardRadiusDefault;   // preferred standoff (cost penalty between hard and soft)
+	bool groundItem = false;             // match ground items (type=ground) instead of spawns
+
+	// Avoid: hard = never enter, soft = preferred standoff (cost penalty between hard and soft).
+	// Seek:  hard = stay within this radius ("radius="), soft = but not closer than this (optional).
+	float hard = kHazardRadiusDefault;
+	float soft = kHazardRadiusDefault;
 	float arcCenterDeg = 0.f;            // relative to the spawn's facing; 0 = front, 180 = back
 	float arcWidthDeg = 360.f;           // 360 = full circle
 	HazardInsideAction inside = HazardInsideAction::Flee;
@@ -57,12 +61,13 @@ struct HazardRule
 	bool IsFullCircle() const { return arcWidthDeg >= 359.9f; }
 };
 
-// One hazard in a published snapshot.
+// One hazard in a published snapshot. Seek entries never affect pathing; only the mover uses them.
 struct HazardEntry
 {
+	HazardMode mode = HazardMode::Avoid;
 	hazard::Shape shape;
-	float hardRadius = 0.f;
-	float softRadius = 0.f;
+	float hardRadius = 0.f;      // seek: outer radius (stay within)
+	float softRadius = 0.f;      // seek: inner radius (not closer than)
 	float height = 0.f;          // navmesh y of the floor under the spawn
 	glm::vec3 eqPos{ 0.f };
 	HazardInsideAction inside = HazardInsideAction::Flee;
@@ -91,11 +96,14 @@ struct HazardSnapshot
 	// standing in one holds position.
 	uint64_t DemotableMask(const glm::vec3& meshPos, float heightExtent) const;
 
-	// index of the first hazard (outside skipMask) whose hard shape contains the position, or -1
+	// index of the first avoid hazard (outside skipMask) whose hard shape contains the position, or -1
 	int FindContaining(const glm::vec3& meshPos, float heightExtent, uint64_t skipMask = 0) const;
 
-	// index of the first hazard (outside skipMask) whose hard shape the segment crosses, or -1
+	// index of the first avoid hazard (outside skipMask) whose hard shape the segment crosses, or -1
 	int FindCrossing(const glm::vec3& a, const glm::vec3& b, float heightExtent, uint64_t skipMask = 0) const;
+
+	// is the position inside seek entry `index` (within its radius and arc, not closer than its inner radius)?
+	bool SatisfiesSeek(size_t index, const glm::vec3& meshPos, float heightExtent) const;
 };
 
 //----------------------------------------------------------------------------
@@ -114,18 +122,22 @@ public:
 
 	void OnAddSpawn(eqlib::PlayerClient* pSpawn);
 	void OnRemoveSpawn(eqlib::PlayerClient* pSpawn);
+	void OnAddGroundItem(eqlib::EQGroundItem* pItem);
+	void OnRemoveGroundItem(eqlib::EQGroundItem* pItem);
 
 	//------------------------------------------------------------------------
 	// rules
 
-	// parse "<name> [type=..] [hard=..] [soft=..] [arc=..] [inside=..] [sticky=..]"
-	bool ParseRule(std::string_view args, HazardRule& out, std::string& error) const;
+	// parse "<name> [type=..] [hard=..|radius=..] [soft=..] [arc=..] [inside=..] [sticky=..]" for a mode
+	bool ParseRule(std::string_view args, HazardMode mode, HazardRule& out, std::string& error) const;
 
 	int AddRule(HazardRule rule);                  // returns the new rule id
 	bool RemoveRule(int id);
 	int RemoveRulesByPattern(std::string_view pattern);
-	void ClearRules(bool transientOnly = false);  // transientOnly: only rules added through the API
+	// transientOnly: only rules added through the API. mode: only rules of that mode (null = all)
+	void ClearRules(bool transientOnly = false, const HazardMode* mode = nullptr);
 	bool SetRuleEnabled(int id, bool enabled);
+	bool SetRuleMode(int id, HazardMode mode);
 
 	const std::vector<HazardRule>& GetRules() const { return m_rules; }
 	std::string DescribeRule(const HazardRule& rule) const;
@@ -151,6 +163,11 @@ public:
 	bool IsAutonomyEnabled() const;
 	bool IsHazardMoveActive() const;
 
+	// prefer escape spots within `radius` of a spawn (e.g. a healer staying in range of an emergency
+	// target) for ttlMs. Repeated requests for the same spawn refresh it. Returns the anchor id.
+	int RequestAnchor(uint32_t spawnId, float radius, uint32_t ttlMs);
+	void ClearAnchor(int anchorId);
+
 	//------------------------------------------------------------------------
 	// commands / ui
 
@@ -163,8 +180,9 @@ private:
 	struct Instance
 	{
 		int ruleId = 0;
-		uint32_t spawnId = 0;
-		eqlib::PlayerClient* ptr = nullptr;
+		uint32_t spawnId = 0;                // spawn id, or ground item DropID when ground
+		bool ground = false;
+		eqlib::PlayerClient* ptr = nullptr;  // spawns only
 		std::string name;
 		uint8_t type = 0;
 		int race = 0;
@@ -191,7 +209,10 @@ private:
 
 	const HazardRule* FindRule(int id) const;
 	bool RuleMatches(const HazardRule& rule, eqlib::PlayerClient* pSpawn) const;
+	bool GroundRuleMatches(const HazardRule& rule, eqlib::EQGroundItem* pItem) const;
 	void MatchSpawn(eqlib::PlayerClient* pSpawn);
+	void MatchGroundItem(eqlib::EQGroundItem* pItem);
+	void ResolveRadii(Instance& inst, const HazardRule& rule, eqlib::PlayerClient* pSpawn);
 	void Rescan();
 	void RefreshInstances();
 	void UpdateInstanceState(Instance& inst, const HazardRule& rule, eqlib::PlayerClient* pSpawn);
@@ -205,7 +226,7 @@ private:
 	std::string SerializeRule(const HazardRule& rule) const;
 	bool DeserializeRule(std::string_view data, HazardRule& out) const;
 
-	void PrintRules() const;
+	void PrintRules(HazardMode mode) const;
 	void PrintStatus() const;
 
 	using clock = std::chrono::steady_clock;

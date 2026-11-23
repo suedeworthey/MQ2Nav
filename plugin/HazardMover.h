@@ -39,6 +39,10 @@ public:
 	// an autonomous move is in progress (HazardMoveStarted .. HazardMoveFinished)
 	bool IsMoveActive() const { return m_moveActive; }
 
+	// prefer escape spots near a spawn (see HazardManager::RequestAnchor)
+	int RequestAnchor(uint32_t spawnId, float radius, uint32_t ttlMs);
+	void ClearAnchor(int anchorId);
+
 	const char* GetStateName() const;
 	void DebugUI();
 
@@ -62,7 +66,15 @@ private:
 
 	bool PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, bool hardBreach);
 	void AbortMove(NavEndReason reason);   // stop our own move and finish it
-	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName);
+	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId);
+
+	// seek: index of the entry to move into (nearest one of the first unsatisfied seek rule), or -1
+	int FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const;
+	bool PlanSeek(const HazardSnapshot& snapshot, int seekIndex);
+
+	// score adjustments shared by escape and seek candidates
+	float AnchorBonus(const glm::vec3& candidateEQ);
+	float SeekBonus(const HazardSnapshot& snapshot, const glm::vec3& candidateMesh) const;
 	void FinishMove(NavEndReason reason);
 	void TryResume();
 
@@ -91,6 +103,23 @@ private:
 	bool m_moveActive = false;
 	std::string m_moveHazardName;
 	glm::vec3 m_moveTarget{ 0.f };
+	bool m_moveIsSeek = false;
+	int m_moveRuleId = 0;
+
+	// seek state
+	bool m_pendingSeek = false;
+	bool m_seekUnsatisfied = false;
+	clock::time_point m_seekUnsatisfiedSince;
+
+	struct Anchor
+	{
+		int id;
+		uint32_t spawnId;
+		float radius;
+		clock::time_point expires;
+	};
+	std::vector<Anchor> m_anchors;
+	int m_nextAnchorId = 1;
 
 	// the command that was running before, to resume afterwards
 	std::shared_ptr<DestinationInfo> m_resume;

@@ -24,9 +24,9 @@ namespace nav {
 //----------------------------------------------------------------------------
 
 // NavAPI interface version. 1 = original methods, 2 = adds the hazard methods (AddHazardRule ..
-// IsHazardMoveActive). Calling a method the loaded MQ2Nav doesn't implement would crash, so check
-// NavSupportsAPIVersion(2) (or the GetNavAPIVersion export) before using newer methods.
-constexpr int NAV_API_VERSION = 2;
+// IsHazardMoveActive), 3 = adds hazard anchors. Calling a method the loaded MQ2Nav doesn't implement
+// would crash, so check NavSupportsAPIVersion(n) (or the GetNavAPIVersion export) before using newer methods.
+constexpr int NAV_API_VERSION = 3;
 
 // For other plugins: true if the loaded MQ2Nav implements at least this NavAPI version.
 inline bool NavSupportsAPIVersion(int version)
@@ -203,6 +203,15 @@ public:
 
 	// True from HazardMoveStarted until HazardMoveFinished. Poll this as a fallback for the events.
 	virtual bool IsHazardMoveActive() = 0;
+
+	//----------------------------------------------------------------------------
+	// Version 3
+
+	// Prefer autonomous escape spots within `radius` of a spawn for the next ttlMs, e.g. a healer
+	// staying in range of an emergency heal target. Hazards always win: if no safe spot is in range,
+	// the anchor is ignored. Calling again for the same spawn refreshes it. Returns an anchor id.
+	virtual int RequestHazardAnchor(uint32_t spawnId, float radius, uint32_t ttlMs) = 0;
+	virtual void ClearHazardAnchor(int anchorId) = 0;
 };
 
 } // namespace nav

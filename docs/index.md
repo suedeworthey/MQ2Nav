@@ -3,7 +3,7 @@
 Navmesh-based navigation and pathfinding for MacroQuest. General usage (`/nav` commands, options, MeshGenerator) is documented on the [MQ2Nav wiki](https://github.com/brainiac/MQ2Nav/wiki). These pages cover the newer features:
 
 * [Hazard avoidance](hazards.md): avoid raid hazards (auras, emitters, rampaging mobs) in every path, and optionally walk out of them automatically.
-    * [/nav avoid](cmd-nav-avoid.md) and [/nav hazard](cmd-nav-hazard.md) command reference
+    * [/nav avoid](cmd-nav-avoid.md), [/nav seek](cmd-nav-seek.md) and [/nav hazard](cmd-nav-hazard.md) command reference
 * [Ledge drop links](drop-links.md): take one-way shortcuts off ledges and out of windows when the fall is safe.
 * [Hazard API for plugin authors](api-hazards.md)
 

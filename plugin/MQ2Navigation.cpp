@@ -362,9 +362,23 @@ public:
 			return -1;
 
 		auto* hazards = m_plugin->Get<HazardManager>();
+
+		// optional leading mode word: "avoid ..." (default) or "seek ..."
+		HazardMode mode = HazardMode::Avoid;
+		auto stripMode = [&](std::string_view word, HazardMode m)
+		{
+			if (spec.size() > word.size() && mq::ci_starts_with(spec, word) && spec[word.size()] == ' ')
+			{
+				spec.remove_prefix(word.size() + 1);
+				mode = m;
+			}
+		};
+		stripMode("seek", HazardMode::Seek);
+		stripMode("avoid", HazardMode::Avoid);
+
 		HazardRule rule;
 		std::string error;
-		if (!hazards->ParseRule(spec, rule, error))
+		if (!hazards->ParseRule(spec, mode, rule, error))
 		{
 			SPDLOG_ERROR("AddHazardRule: {}", error);
 			return -1;
@@ -428,6 +442,17 @@ public:
 	virtual bool IsHazardMoveActive() override
 	{
 		return m_plugin->IsInitialized() && m_plugin->Get<HazardManager>()->IsHazardMoveActive();
+	}
+
+	virtual int RequestHazardAnchor(uint32_t spawnId, float radius, uint32_t ttlMs) override
+	{
+		return m_plugin->IsInitialized() ? m_plugin->Get<HazardManager>()->RequestAnchor(spawnId, radius, ttlMs) : -1;
+	}
+
+	virtual void ClearHazardAnchor(int anchorId) override
+	{
+		if (m_plugin->IsInitialized())
+			m_plugin->Get<HazardManager>()->ClearAnchor(anchorId);
 	}
 
 	//============================================================================
@@ -586,10 +611,17 @@ void MQ2NavigationPlugin::Plugin_SetGameState(DWORD GameState)
 
 void MQ2NavigationPlugin::Plugin_OnAddGroundItem(PGROUNDITEM pGroundItem)
 {
+	if (!m_initialized)
+		return;
+
+	Get<HazardManager>()->OnAddGroundItem(pGroundItem);
 }
 
 void MQ2NavigationPlugin::Plugin_OnRemoveGroundItem(PGROUNDITEM pGroundItem)
 {
+	if (m_initialized)
+		Get<HazardManager>()->OnRemoveGroundItem(pGroundItem);
+
 	// if the item we targetted for navigation has been removed, clear it out
 	if (m_endingGround == pGroundItem)
 	{
@@ -968,7 +1000,7 @@ void MQ2NavigationPlugin::Command_Navigate(std::string_view line)
 	}
 
 	// parse /nav avoid ... and /nav hazard ...
-	if (!_stricmp(buffer, "avoid") || !_stricmp(buffer, "hazard") || !_stricmp(buffer, "hazards"))
+	if (!_stricmp(buffer, "avoid") || !_stricmp(buffer, "seek") || !_stricmp(buffer, "hazard") || !_stricmp(buffer, "hazards"))
 	{
 		Get<HazardManager>()->HandleCommand(mutableLine);
 		return;

@@ -169,7 +169,8 @@ uint64_t HazardSnapshot::DemotableMask(const glm::vec3& meshPos, float heightExt
 	for (size_t i = 0; i < hazards.size() && i < 63; ++i)
 	{
 		const HazardEntry& h = hazards[i];
-		if (h.inside == HazardInsideAction::Flee
+		if (h.mode == HazardMode::Avoid
+			&& h.inside == HazardInsideAction::Flee
 			&& std::fabs(meshPos.y - h.height) <= heightExtent
 			&& hazard::PointInShape(h.shape, p, h.hardRadius))
 		{
@@ -187,10 +188,26 @@ int HazardSnapshot::FindContaining(const glm::vec3& meshPos, float heightExtent,
 		if (i < 63 && (skipMask & HazardBit(i)))
 			continue;
 		const HazardEntry& h = hazards[i];
+		if (h.mode != HazardMode::Avoid)
+			continue;
 		if (std::fabs(meshPos.y - h.height) <= heightExtent && hazard::PointInShape(h.shape, p, h.hardRadius))
 			return static_cast<int>(i);
 	}
 	return -1;
+}
+
+bool HazardSnapshot::SatisfiesSeek(size_t index, const glm::vec3& meshPos, float heightExtent) const
+{
+	const HazardEntry& h = hazards[index];
+	if (std::fabs(meshPos.y - h.height) > heightExtent)
+		return false;
+
+	glm::vec2 p = To2D(meshPos);
+	if (!hazard::PointInShape(h.shape, p, h.hardRadius))
+		return false;
+
+	// not closer than the inner radius (e.g. "behind the boss, but out of its melee")
+	return h.softRadius <= 0.f || glm::distance(p, h.shape.center) >= h.softRadius;
 }
 
 int HazardSnapshot::FindCrossing(const glm::vec3& a, const glm::vec3& b, float heightExtent, uint64_t skipMask) const
@@ -201,6 +218,8 @@ int HazardSnapshot::FindCrossing(const glm::vec3& a, const glm::vec3& b, float h
 		if (i < 63 && (skipMask & HazardBit(i)))
 			continue;
 		const HazardEntry& h = hazards[i];
+		if (h.mode != HazardMode::Avoid)
+			continue;
 		if (std::fabs(a.y - h.height) > heightExtent && std::fabs(b.y - h.height) > heightExtent)
 			continue;
 		if (hazard::SegmentIntersectsShape(a2, b2, h.shape, h.hardRadius))
@@ -293,6 +312,16 @@ bool HazardManager::IsHazardMoveActive() const
 	return m_mover->IsMoveActive();
 }
 
+int HazardManager::RequestAnchor(uint32_t spawnId, float radius, uint32_t ttlMs)
+{
+	return m_mover->RequestAnchor(spawnId, radius, ttlMs);
+}
+
+void HazardManager::ClearAnchor(int anchorId)
+{
+	m_mover->ClearAnchor(anchorId);
+}
+
 void HazardManager::SetZoneId(int zoneId)
 {
 	if (zoneId == m_zoneId)
@@ -381,6 +410,31 @@ void HazardManager::OnRemoveSpawn(PlayerClient* pSpawn)
 	}
 }
 
+void HazardManager::OnAddGroundItem(EQGroundItem* pItem)
+{
+	if (!pItem || m_rules.empty())
+		return;
+
+	MatchGroundItem(pItem);
+}
+
+void HazardManager::OnRemoveGroundItem(EQGroundItem* pItem)
+{
+	if (!pItem)
+		return;
+
+	const uint32_t dropId = static_cast<uint32_t>(pItem->DropID);
+	auto it = std::remove_if(m_instances.begin(), m_instances.end(),
+		[dropId](const Instance& inst) { return inst.ground && inst.spawnId == dropId; });
+
+	if (it != m_instances.end())
+	{
+		m_instances.erase(it, m_instances.end());
+		m_dirty = true;
+		m_overlayDirty = true;
+	}
+}
+
 //----------------------------------------------------------------------------
 
 const HazardRule* HazardManager::FindRule(int id) const
@@ -395,7 +449,7 @@ const HazardRule* HazardManager::FindRule(int id) const
 
 bool HazardManager::RuleMatches(const HazardRule& rule, PlayerClient* pSpawn) const
 {
-	if (!rule.enabled || rule.mode != HazardMode::Avoid || rule.pattern.empty())
+	if (!rule.enabled || rule.groundItem || rule.pattern.empty())
 		return false;
 
 	if (pSpawn == pLocalPlayer || pSpawn == pControlledPlayer)
@@ -441,21 +495,108 @@ void HazardManager::MatchSpawn(PlayerClient* pSpawn)
 	}
 }
 
+bool HazardManager::GroundRuleMatches(const HazardRule& rule, EQGroundItem* pItem) const
+{
+	if (!rule.enabled || !rule.groundItem || rule.pattern.empty() || !pItem)
+		return false;
+
+	// the actor name (e.g. IT10650_ACTORDEF) or the friendly name shown for the item
+	if (mq::ci_find_substr(pItem->Name, rule.pattern) != -1)
+		return true;
+
+	char friendly[MAX_STRING] = { 0 };
+	GetFriendlyNameForGroundItem(pItem, friendly, sizeof(friendly));
+	return mq::ci_find_substr(friendly, rule.pattern) != -1;
+}
+
+void HazardManager::MatchGroundItem(EQGroundItem* pItem)
+{
+	for (const HazardRule& rule : m_rules)
+	{
+		if (!GroundRuleMatches(rule, pItem))
+			continue;
+
+		const uint32_t dropId = static_cast<uint32_t>(pItem->DropID);
+		bool exists = std::any_of(m_instances.begin(), m_instances.end(),
+			[&](const Instance& inst) { return inst.ruleId == rule.id && inst.ground && inst.spawnId == dropId; });
+		if (exists)
+			continue;
+
+		char friendly[MAX_STRING] = { 0 };
+		GetFriendlyNameForGroundItem(pItem, friendly, sizeof(friendly));
+
+		Instance inst;
+		inst.ruleId = rule.id;
+		inst.spawnId = dropId;
+		inst.ground = true;
+		inst.name = friendly[0] ? friendly : pItem->Name;
+		inst.eqPos = { pItem->X, pItem->Y, pItem->Z };
+		inst.floorHeight = pItem->Z;
+		inst.heading = pItem->Heading;
+		ResolveRadii(inst, rule, nullptr);
+		m_instances.push_back(std::move(inst));
+		m_dirty = true;
+		m_overlayDirty = true;
+
+		SPDLOG_DEBUG("Hazard: tracking ground item {} ({}) for rule {}", pItem->Name, dropId, rule.id);
+	}
+}
+
 void HazardManager::Rescan()
 {
-	if (!pSpawnManager)
-		return;
-
-	for (PlayerClient* pSpawn = pSpawnManager->FirstSpawn; pSpawn; pSpawn = pSpawn->GetNext())
+	if (pSpawnManager)
 	{
-		MatchSpawn(pSpawn);
+		for (PlayerClient* pSpawn = pSpawnManager->FirstSpawn; pSpawn; pSpawn = pSpawn->GetNext())
+			MatchSpawn(pSpawn);
 	}
+
+	bool anyGroundRules = std::any_of(m_rules.begin(), m_rules.end(),
+		[](const HazardRule& r) { return r.enabled && r.groundItem; });
+	if (anyGroundRules && pItemList)
+	{
+		for (EQGroundItem* pItem = pItemList->Top; pItem; pItem = pItem->pNext)
+			MatchGroundItem(pItem);
+	}
+}
+
+void HazardManager::ResolveRadii(Instance& inst, const HazardRule& rule, PlayerClient* pSpawn)
+{
+	auto& settings = nav::GetSettings();
+
+	auto resolve = [&](float value, float defaultValue) -> float
+	{
+		if (value == kHazardRadiusRampage)
+		{
+			PlayerClient* me = pControlledPlayer ? pControlledPlayer : pLocalPlayer;
+			float melee = (me && pSpawn) ? GetMeleeRange(me, pSpawn) : 14.f;
+			return melee + settings.hazard_rampage_margin;
+		}
+		return value > 0.f ? value : defaultValue;
+	};
+
+	float hard, soft;
+	if (rule.mode == HazardMode::Seek)
+	{
+		// outer: stay within; inner: but not closer than (0 = no inner limit)
+		hard = resolve(rule.hard, settings.hazard_seek_default_radius);
+		soft = std::clamp(resolve(rule.soft, 0.f), 0.f, hard * 0.9f);
+	}
+	else
+	{
+		hard = resolve(rule.hard, settings.hazard_default_hard);
+		float softDefault = hard + std::max(0.f, settings.hazard_default_soft - settings.hazard_default_hard);
+		soft = std::max(hard, resolve(rule.soft, softDefault));
+	}
+
+	if (std::fabs(hard - inst.hardRadius) > 0.05f || std::fabs(soft - inst.softRadius) > 0.05f)
+		m_overlayDirty = true;
+
+	inst.hardRadius = hard;
+	inst.softRadius = soft;
 }
 
 void HazardManager::UpdateInstanceState(Instance& inst, const HazardRule& rule, PlayerClient* pSpawn)
 {
-	auto& settings = nav::GetSettings();
-
 	glm::vec3 pos = GetSpawnPosition(pSpawn);
 	if (glm::distance(pos, inst.eqPos) > 0.05f || std::fabs(pSpawn->Heading - inst.heading) > 0.5f)
 		m_overlayDirty = true;
@@ -464,27 +605,7 @@ void HazardManager::UpdateInstanceState(Instance& inst, const HazardRule& rule, 
 	inst.floorHeight = pSpawn->FloorHeight;
 	inst.heading = pSpawn->Heading;
 
-	auto resolve = [&](float value, float defaultValue) -> float
-	{
-		if (value == kHazardRadiusRampage)
-		{
-			PlayerClient* me = pControlledPlayer ? pControlledPlayer : pLocalPlayer;
-			float melee = me ? GetMeleeRange(me, pSpawn) : 14.f;
-			return melee + settings.hazard_rampage_margin;
-		}
-		return value > 0.f ? value : defaultValue;
-	};
-
-	float hard = resolve(rule.hard, settings.hazard_default_hard);
-	float softDefault = hard + std::max(0.f, settings.hazard_default_soft - settings.hazard_default_hard);
-	float soft = resolve(rule.soft, softDefault);
-
-	soft = std::max(hard, soft);
-	if (std::fabs(hard - inst.hardRadius) > 0.05f || std::fabs(soft - inst.softRadius) > 0.05f)
-		m_overlayDirty = true;
-
-	inst.hardRadius = hard;
-	inst.softRadius = soft;
+	ResolveRadii(inst, rule, pSpawn);
 }
 
 void HazardManager::RefreshInstances()
@@ -496,6 +617,38 @@ void HazardManager::RefreshInstances()
 	{
 		Instance& inst = *it;
 		const HazardRule* rule = FindRule(inst.ruleId);
+
+		if (inst.ground)
+		{
+			MQGroundSpawn ground = (rule && rule->enabled) ? GetGroundSpawnByID(static_cast<int>(inst.spawnId)) : MQGroundSpawn{};
+			if (!ground)
+			{
+				it = m_instances.erase(it);
+				m_dirty = true;
+				m_overlayDirty = true;
+				continue;
+			}
+
+			CVector3 pos = ground.Position();
+			glm::vec3 eqPos{ pos.X, pos.Y, pos.Z };
+			if (glm::distance(eqPos, inst.eqPos) > 0.05f)
+				m_overlayDirty = true;
+			inst.eqPos = eqPos;
+			inst.floorHeight = pos.Z;
+			inst.heading = ground.Heading();
+			ResolveRadii(inst, *rule, nullptr);
+
+			if (glm::distance(inst.eqPos, inst.pathedPos) > settings.hazard_move_epsilon
+				|| std::fabs(inst.hardRadius - inst.pathedHard) > 0.25f
+				|| std::fabs(inst.softRadius - inst.pathedSoft) > 0.25f)
+			{
+				inst.polysValid = false;
+				m_dirty = true;
+			}
+			++it;
+			continue;
+		}
+
 		PlayerClient* pSpawn = GetSpawnByID(inst.spawnId);
 
 		// gone, or the id now belongs to a different spawn object: drop it and let the rescan re-match
@@ -592,6 +745,7 @@ void HazardManager::RebuildSnapshot()
 		}
 
 		HazardEntry entry;
+		entry.mode = rule->mode;
 		entry.shape.center = { inst.pathedPos.x, inst.pathedPos.y };
 		entry.shape.facing = hazard::HeadingToRadians(inst.pathedHeading);
 		entry.shape.arcCenter = hazard::DegToRad(rule->arcCenterDeg);
@@ -605,10 +759,19 @@ void HazardManager::RebuildSnapshot()
 		entry.spawnId = inst.spawnId;
 		entry.name = inst.name;
 
-		if (!inst.polysValid && query)
+		if (!inst.polysValid)
 		{
-			ClassifyPolys(inst, entry.shape, query.get());
-			++reclassified;
+			if (rule->mode != HazardMode::Avoid)
+			{
+				// seek zones don't affect pathing
+				inst.polys.clear();
+				inst.polysValid = true;
+			}
+			else if (query)
+			{
+				ClassifyPolys(inst, entry.shape, query.get());
+				++reclassified;
+			}
 		}
 
 		size_t index = snapshot->hazards.size();
@@ -733,9 +896,19 @@ void HazardManager::UpdateVisuals()
 					}
 				};
 
-				drawOutline(inst.hardRadius, DXColor(255, 40, 40, 255));
-				if (inst.softRadius > inst.hardRadius + 0.1f)
-					drawOutline(inst.softRadius, DXColor(255, 220, 0, 200));
+				if (rule->mode == HazardMode::Seek)
+				{
+					// green: stay within; pale green: not closer than
+					drawOutline(inst.hardRadius, DXColor(40, 220, 60, 255));
+					if (inst.softRadius > 0.1f)
+						drawOutline(inst.softRadius, DXColor(160, 255, 160, 160));
+				}
+				else
+				{
+					drawOutline(inst.hardRadius, DXColor(255, 40, 40, 255));
+					if (inst.softRadius > inst.hardRadius + 0.1f)
+						drawOutline(inst.softRadius, DXColor(255, 220, 0, 200));
+				}
 			}
 			dd.end();
 		}
@@ -761,16 +934,19 @@ void HazardManager::UpdateVisuals()
 	for (size_t i = 0; i < m_instances.size(); ++i)
 	{
 		const Instance& inst = m_instances[i];
+		const HazardRule* rule = FindRule(inst.ruleId);
+		const bool seek = rule && rule->mode == HazardMode::Seek;
 
 		nav::MapCircle* hard = m_mapCircles[i * 2].get();
-		hard->SetColor(0xffff2828);
+		hard->SetColor(seek ? 0xff28dc3c : 0xffff2828);
 		hard->SetLayer(settings.hazard_map_layer);
 		hard->SetCircle(inst.eqPos, inst.hardRadius);
 
 		nav::MapCircle* soft = m_mapCircles[i * 2 + 1].get();
-		if (inst.softRadius > inst.hardRadius + 0.1f)
+		bool drawSecond = seek ? inst.softRadius > 0.1f : inst.softRadius > inst.hardRadius + 0.1f;
+		if (drawSecond)
 		{
-			soft->SetColor(0xffffdc00);
+			soft->SetColor(seek ? 0xffa0ffa0 : 0xffffdc00);
 			soft->SetLayer(settings.hazard_map_layer);
 			soft->SetCircle(inst.eqPos, inst.softRadius);
 		}
@@ -808,7 +984,7 @@ float HazardManager::GetHazardDistance(const glm::vec3& eqPos) const
 	glm::vec2 p{ eqPos.x, eqPos.y };
 	for (const HazardEntry& h : snapshot->hazards)
 	{
-		if (std::fabs(eqPos.z - h.height) > nav::GetSettings().hazard_height_extent)
+		if (h.mode != HazardMode::Avoid || std::fabs(eqPos.z - h.height) > nav::GetSettings().hazard_height_extent)
 			continue;
 		if (hazard::PointInShape(h.shape, p, h.hardRadius))
 			return -1.f;
@@ -820,13 +996,14 @@ float HazardManager::GetHazardDistance(const glm::vec3& eqPos) const
 //============================================================================
 // rules
 
-bool HazardManager::ParseRule(std::string_view args, HazardRule& out, std::string& error) const
+bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule& out, std::string& error) const
 {
 	char line[MAX_STRING] = { 0 };
 	strncpy_s(line, args.data(), std::min(args.size(), sizeof(line) - 1));
 	char buffer[MAX_STRING] = { 0 };
 
 	HazardRule rule;
+	rule.mode = mode;
 
 	GetArg(buffer, line, 1);
 	rule.pattern = buffer;
@@ -856,10 +1033,10 @@ bool HazardManager::ParseRule(std::string_view args, HazardRule& out, std::strin
 		{
 			if (mq::ci_equals(value, "ground"))
 			{
-				error = "type=ground is not supported yet";
-				return false;
+				rule.groundItem = true;
+				rule.spawnType = -1;
 			}
-			if (!ParseSpawnType(value, rule.spawnType))
+			else if (!ParseSpawnType(value, rule.spawnType))
 			{
 				error = fmt::format("unknown type '{}'", value);
 				return false;
@@ -881,7 +1058,7 @@ bool HazardManager::ParseRule(std::string_view args, HazardRule& out, std::strin
 				return false;
 			}
 		}
-		else if (mq::ci_equals(key, "inside"))
+		else if (mq::ci_equals(key, "inside") && mode == HazardMode::Avoid)
 		{
 			if (mq::ci_equals(value, "flee")) rule.inside = HazardInsideAction::Flee;
 			else if (mq::ci_equals(value, "hold")) rule.inside = HazardInsideAction::Hold;
@@ -945,14 +1122,14 @@ int HazardManager::RemoveRulesByPattern(std::string_view pattern)
 	return static_cast<int>(ids.size());
 }
 
-void HazardManager::ClearRules(bool transientOnly)
+void HazardManager::ClearRules(bool transientOnly, const HazardMode* mode)
 {
-	if (transientOnly)
+	if (transientOnly || mode)
 	{
 		std::vector<int> ids;
 		for (const HazardRule& rule : m_rules)
 		{
-			if (rule.transient)
+			if ((!transientOnly || rule.transient) && (!mode || rule.mode == *mode))
 				ids.push_back(rule.id);
 		}
 		for (int id : ids)
@@ -984,12 +1161,44 @@ bool HazardManager::SetRuleEnabled(int id, bool enabled)
 	return false;
 }
 
+bool HazardManager::SetRuleMode(int id, HazardMode mode)
+{
+	for (HazardRule& rule : m_rules)
+	{
+		if (rule.id == id)
+		{
+			if (rule.mode == mode)
+				return true;
+
+			rule.mode = mode;
+
+			// radii and polygon classification depend on the mode
+			for (Instance& inst : m_instances)
+			{
+				if (inst.ruleId == id)
+					inst.polysValid = false;
+			}
+			m_rescanRequested = true;
+			m_dirty = true;
+			m_overlayDirty = true;
+			m_mapVersion = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
 std::string HazardManager::DescribeRule(const HazardRule& rule) const
 {
-	std::string text = fmt::format("\"{}\"", rule.pattern);
-	if (rule.spawnType != -1)
+	std::string text = fmt::format("{} \"{}\"", rule.mode == HazardMode::Seek ? "seek" : "avoid", rule.pattern);
+	if (rule.groundItem)
+		text += " type=ground";
+	else if (rule.spawnType != -1)
 		text += fmt::format(" type={}", SpawnTypeToString(rule.spawnType));
-	text += fmt::format(" hard={} soft={}", RadiusToString(rule.hard), RadiusToString(rule.soft));
+	if (rule.mode == HazardMode::Seek)
+		text += fmt::format(" radius={} soft={}", RadiusToString(rule.hard), RadiusToString(rule.soft));
+	else
+		text += fmt::format(" hard={} soft={}", RadiusToString(rule.hard), RadiusToString(rule.soft));
 	if (!rule.IsFullCircle())
 		text += fmt::format(" arc={:g},{:g}", rule.arcCenterDeg, rule.arcWidthDeg);
 	if (rule.inside == HazardInsideAction::Hold)
@@ -1007,7 +1216,7 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 	return fmt::format("{}|{}|{}|{}|{}|{:g}|{:g}|{}|{}|{}",
 		rule.mode == HazardMode::Avoid ? "avoid" : "seek",
 		rule.pattern,
-		SpawnTypeToString(rule.spawnType),
+		rule.groundItem ? "ground" : SpawnTypeToString(rule.spawnType),
 		RadiusToString(rule.hard),
 		RadiusToString(rule.soft),
 		rule.arcCenterDeg,
@@ -1029,7 +1238,11 @@ bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) cons
 	else return false;
 
 	rule.pattern = std::string(parts[1]);
-	if (rule.pattern.empty() || !ParseSpawnType(parts[2], rule.spawnType))
+	if (rule.pattern.empty())
+		return false;
+	if (mq::ci_equals(parts[2], "ground"))
+		rule.groundItem = true;
+	else if (!ParseSpawnType(parts[2], rule.spawnType))
 		return false;
 	if (!ParseRadius(parts[3], rule.hard) || !ParseRadius(parts[4], rule.soft))
 		return false;
@@ -1132,19 +1345,26 @@ void HazardManager::SaveRules()
 //============================================================================
 // commands
 
-void HazardManager::PrintRules() const
+void HazardManager::PrintRules(HazardMode mode) const
 {
-	if (m_rules.empty())
+	const bool seek = mode == HazardMode::Seek;
+	const char* kind = seek ? "seek" : "avoid";
+
+	bool any = std::any_of(m_rules.begin(), m_rules.end(), [mode](const HazardRule& r) { return r.mode == mode; });
+	if (!any)
 	{
-		WriteChatf(PLUGIN_MSG "No hazard rules for \ag%s\ax.", GetShortZone(m_zoneId));
+		WriteChatf(PLUGIN_MSG "No %s rules for \ag%s\ax.", kind, GetShortZone(m_zoneId));
 		return;
 	}
 
 	glm::vec3 me = GetMyPosition();
-	WriteChatf(PLUGIN_MSG "Hazard rules for \ag%s\ax:", GetShortZone(m_zoneId));
+	WriteChatf(PLUGIN_MSG "%s rules for \ag%s\ax:", seek ? "Seek" : "Avoid", GetShortZone(m_zoneId));
 	for (const HazardRule& rule : m_rules)
 	{
-		WriteChatf(PLUGIN_MSG "  \at%d\ax: avoid %s%s%s", rule.id, DescribeRule(rule).c_str(),
+		if (rule.mode != mode)
+			continue;
+
+		WriteChatf(PLUGIN_MSG "  \at%d\ax: %s%s%s", rule.id, DescribeRule(rule).c_str(),
 			rule.enabled ? "" : " \ar[disabled]\ax", rule.transient ? " \a-w[api]\ax" : "");
 
 		for (const Instance& inst : m_instances)
@@ -1153,9 +1373,12 @@ void HazardManager::PrintRules() const
 				continue;
 
 			float dist = glm::distance(glm::vec2(me.x, me.y), glm::vec2(inst.eqPos.x, inst.eqPos.y));
-			WriteChatf(PLUGIN_MSG "      \ay%s\ax (%u) dist \ag%.1f\ax hard %.1f soft %.1f%s%s",
-				inst.name.c_str(), inst.spawnId, dist, inst.hardRadius, inst.softRadius,
-				dist <= inst.hardRadius ? " \ar[INSIDE]\ax" : "",
+			const char* state = seek
+				? (dist <= inst.hardRadius && dist >= inst.softRadius ? " \ag[IN ZONE]\ax" : "")
+				: (dist <= inst.hardRadius ? " \ar[INSIDE]\ax" : "");
+			WriteChatf(PLUGIN_MSG "      \ay%s\ax (%s%u) dist \ag%.1f\ax %s %.1f soft %.1f%s%s",
+				inst.name.c_str(), inst.ground ? "ground " : "", inst.spawnId, dist,
+				seek ? "radius" : "hard", inst.hardRadius, inst.softRadius, state,
 				inst.renamed ? " \ao[renamed]\ax" : "");
 		}
 	}
@@ -1184,6 +1407,8 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "    avoid every spawn whose name contains <name>. hard = never enter, soft = keep this far if possible.");
 	WriteChatf(PLUGIN_MSG "    inside=flee (default) lets paths leave the hazard when you're caught in it; inside=hold refuses to move.");
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid remove <id|\"name\">\ax, \ag/nav avoid list\ax, \ag/nav avoid clear\ax, \ag/nav avoid enable|disable <id>\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav seek add \"<name>\" [type=...] [radius=<n>|rampage] [soft=<n>] [arc=back|...]\ax - with autonomy on, go to and stay within radius of the spawn (not closer than soft). Also remove/list/clear/enable/disable.");
+	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
 	WriteChatf(PLUGIN_MSG "  Navigation option \aynoavoid\ax ignores hazards for one command.");
@@ -1203,22 +1428,26 @@ bool HazardManager::HandleCommand(const char* line)
 
 	auto& settings = nav::GetSettings();
 
-	if (!_stricmp(cmd, "avoid"))
+	if (!_stricmp(cmd, "avoid") || !_stricmp(cmd, "seek"))
 	{
+		const HazardMode mode = !_stricmp(cmd, "seek") ? HazardMode::Seek : HazardMode::Avoid;
+
 		if (!_stricmp(sub, "add"))
 		{
 			const char* rest = GetNextArg(mutableLine, 2);
 			HazardRule rule;
 			std::string error;
-			if (!ParseRule(rest ? rest : "", rule, error))
+			if (!ParseRule(rest ? rest : "", mode, rule, error))
 			{
-				SPDLOG_ERROR("Invalid hazard rule: {}", error);
+				SPDLOG_ERROR("Invalid {} rule: {}", cmd, error);
 				HazardHelp();
 				return true;
 			}
 
 			int id = AddRule(rule);
-			SPDLOG_INFO("Added hazard rule {}: avoid {}", id, DescribeRule(rule));
+			SPDLOG_INFO("Added hazard rule {}: {}", id, DescribeRule(rule));
+			if (mode == HazardMode::Seek && !m_autonomy)
+				SPDLOG_INFO("Seek rules only move you while autonomy is on: /nav hazard on");
 			return true;
 		}
 
@@ -1226,7 +1455,7 @@ bool HazardManager::HandleCommand(const char* line)
 		{
 			if (!arg[0])
 			{
-				SPDLOG_ERROR("Usage: /nav avoid remove <id|\"name\">");
+				SPDLOG_ERROR("Usage: /nav {} remove <id|\"name\">", cmd);
 				return true;
 			}
 
@@ -1255,14 +1484,14 @@ bool HazardManager::HandleCommand(const char* line)
 
 		if (!_stricmp(sub, "clear"))
 		{
-			ClearRules();
-			SPDLOG_INFO("Cleared hazard rules for {}", GetShortZone(m_zoneId));
+			ClearRules(false, &mode);
+			SPDLOG_INFO("Cleared {} rules for {}", cmd, GetShortZone(m_zoneId));
 			return true;
 		}
 
 		if (!_stricmp(sub, "list") || !sub[0])
 		{
-			PrintRules();
+			PrintRules(mode);
 			return true;
 		}
 

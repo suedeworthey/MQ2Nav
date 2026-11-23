@@ -81,6 +81,13 @@ struct SettingsData
 	// radius=rampage resolves to melee range between you and the spawn plus this margin
 	float hazard_rampage_margin = 5.f;
 
+	// seek rules: radius when not given, and how long you may be outside before nav moves you back
+	float hazard_seek_default_radius = 10.f;
+	int hazard_seek_grace_ms = 500;
+
+	// anchor bonus: escape spots within an anchor (e.g. an emergency heal target's range) win over others
+	float hazard_anchor_weight = 1000.f;
+
 	// path cost multipliers (all >= 1). soft: graded penalty inside the soft ring.
 	// boundary: polygons that touch a hard radius. inside: the hazard you're standing in while leaving it.
 	float hazard_soft_cost_mult = 6.f;
