@@ -1,0 +1,25 @@
+# Local preview of the MQ2Nav docs:
+#   pip install mkdocs-material
+#   mkdocs serve
+site_name: MQ2Nav
+docs_dir: docs
+theme:
+  name: material
+  features:
+    - content.code.copy
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+nav:
+  - Home: index.md
+  - Hazard avoidance: hazards.md
+  - Commands:
+      - /nav avoid: cmd-nav-avoid.md
+      - /nav hazard: cmd-nav-hazard.md
+  - Ledge drop links: drop-links.md
+  - Plugin API (hazards): api-hazards.md

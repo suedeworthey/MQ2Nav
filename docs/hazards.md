@@ -1,0 +1,227 @@
+---
+tags:
+  - feature
+---
+
+# Hazard avoidance
+
+Raid encounters often spawn things you must not stand in or walk through: auras, untargetable emitters, mobs that rampage. Hazards tell MQ2Nav about them. Every path MQ2Nav calculates then routes around them, and with **autonomy** turned on, MQ2Nav will also walk you out of one on its own.
+
+## Quick start
+
+Try it in a safe zone with any NPC before you rely on it in a raid:
+
+```eqcommand
+/nav avoid add "Priest of Discord" hard=15 soft=25
+/nav loc <a spot on the far side of him>
+```
+
+A red ring (hard radius) and a yellow ring (soft radius) appear around the NPC, in the world and on the map. The path bends around the yellow ring. `/nav spawn Priest of Discord` now fails with *Destination is inside hazard*; add `| noavoid` to either command to ignore hazards for that command.
+
+Turn on autonomy and walk into the red ring:
+
+```eqcommand
+/nav hazard on
+```
+
+After a short, random reaction time you'll walk out to a spot between the red and yellow rings.
+
+## How hazards work
+
+### Rules and tracked spawns
+
+A **rule** says what to avoid; every spawn in the zone that matches it is **tracked** as a hazard.
+
+* **Name:** a case-insensitive part of the spawn's name. `"swirling void"` matches *a swirling void* and *a_swirling_void00*. Every matching spawn is tracked, not just the nearest one. You are never matched.
+* **Type** (optional): only match spawns of that type, e.g. `type=untargetable` for emitters or `type=npc`.
+* Rules are saved per zone and load automatically when you zone in.
+
+Tracked spawns are updated five times a second (positions, facing) and the zone is rescanned every second for new matches. A spawn is dropped when it despawns. If its spawn ID is reused by a different spawn, the old entry is dropped and the new spawn is matched from scratch.
+
+!!! tip "Renaming tricks"
+    Some encounters rename or change the type of a spawn to break scripts. With `sticky=on` (the default), a spawn that was matched once stays tracked even after its name or type changes; the change is logged. Use `sticky=off` if a rename should end the hazard.
+
+### Hard and soft radius
+
+| | Meaning |
+|---|---|
+| **hard** | Never enter. If there's no way to the destination that stays outside every hard radius, navigation fails and you stand still. |
+| **soft** | Preferred standoff. Paths stay outside it when they reasonably can; the closer to the hard radius, the more a path is penalized. It is never a reason to fail. |
+
+Defaults are hard 15 and soft 25. If you only give `hard`, soft is hard plus the default gap (10).
+
+`hard=rampage` (or `soft=rampage`) uses your melee range to that spawn plus a margin (5 by default), recalculated as you or it change. Useful for bosses with rampage or flurry ranges.
+
+### Arcs
+
+`arc=` limits a hazard to a slice of the circle, relative to the direction the spawn is facing. It turns with the spawn.
+
+| Value | Slice |
+|---|---|
+| `front` | 90° in front of the spawn (frontal cone / breath) |
+| `back` | 90° behind it (tail swipe) |
+| `left`, `right` | 90° to that side |
+| `full` | the whole circle (default) |
+| `<center>,<width>` | any slice: center in degrees from the spawn's front (`180` = behind), width in degrees. `arc=0,120` is a 120° frontal cone. |
+
+```eqcommand
+/nav avoid add "Vulak" hard=40 arc=front
+```
+
+!!! note
+    The left/right presets still need confirming in game. If `left` turns out to be on the spawn's right, use `<center>,<width>` with the opposite sign. On the map, arcs are drawn as full circles.
+
+### When you're already inside
+
+What happens if a hazard spawns on you, or moves onto you:
+
+* `inside=flee` (default): paths may cross this hazard to get out of it, by the shortest way. They still never enter any *other* hazard.
+* `inside=hold`: this hazard stays a hard wall even while you stand in it, so nav refuses to move. Use it for mechanics where moving is what triggers the damage.
+
+### What respects hazards
+
+Everything that calculates a path: `/nav` commands from you, macros or Lua, navigation started by other plugins, and the path length / reachability checks other plugins use (`${Navigation.PathLength}`, `${Navigation.PathExists}`, and the plugin API). For example, MQ2AFNuke's puller won't pick a mob that can only be reached by walking through a hazard.
+
+Add `noavoid` to a single command to ignore hazards for it:
+
+```eqcommand
+/nav spawn Vulak | dist=30 noavoid
+```
+
+### Destinations inside a hazard
+
+Navigating to a spot inside a hazard (including the hazard spawn itself) fails, unless you use `distance=`. In that case nav aims for the nearest point just outside the hard radius, as long as that point is within the distance you asked for:
+
+```eqcommand
+/nav spawn Vulak | dist=50
+```
+
+works with `hard=40`; `dist=10` does not.
+
+### When a hazard blocks an active path
+
+Nav repaths whenever a hazard is added, moves or disappears. If a moving hazard cuts off the only way while you're walking, navigation stops and reports *Navigation stopped: …*. Other plugins see a `NavFailed` event. You stand still rather than walk through it.
+
+## Autonomy
+
+With autonomy on (`/nav hazard on`, saved per zone), MQ2Nav reacts to hazards even when no navigation command is running.
+
+1. You end up inside a hazard's hard radius (rules with `inside=flee` only).
+2. Nav waits a random reaction time, 250 to 1200 ms by default, like a player noticing.
+3. It picks an escape point. It samples spots around the hazard between the hard and soft radius, keeps the ones that are on the mesh, on your floor and outside every hazard, and scores them by path length, distance from other hazards and a random term. The spot is different nearly every time.
+4. While it moves you, anything else that steers you is paused (below), then resumed when you arrive.
+5. If you were navigating somewhere, that command is re-issued from where you are. If its target despawned in the meantime, it isn't.
+
+If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If no safe spot exists, it logs a warning and holds position.
+
+It never fights you:
+
+* `/nav stop` during an autonomous move cancels it, forgets the interrupted command, and backs off for 3 seconds.
+* Pressing a movement key backs off for 2 seconds.
+* A new `/nav` command from you or another plugin always wins.
+
+### What gets paused while moving
+
+| Setting | Default | What it does |
+|---|---|---|
+| Extra start commands | `/squelch /stick off;/squelch /moveto off;/squelch /afollow off` | Run when the move starts |
+| Pause the running macro | on | `/mqpause on`, then `/mqpause off` (only if a macro is running and wasn't already paused) |
+| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if `MQ2<class>` (e.g. MQ2War) is loaded |
+| Extra end commands | (none) | Run when the move ends |
+
+`{class}` is your three-letter class code in lower case (`war`, `enc`, ...). Commands are `;`-separated. Edit them in the Tools tab or with `/nav ini`.
+
+!!! warning "CWTN plugins"
+    The default CWTN pause/resume commands are a best guess. Check them against your CWTN plugin's documentation and adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand`.
+
+**MQ2AFNuke** and **MQ2Heals** recognise autonomous moves directly. While one is in progress they don't pull, stick, chase, navigate or start casts. They pick up where they left off afterwards.
+
+!!! danger "Instant-death mechanics"
+    The reaction delay also applies to auras that kill instantly. For those, lower the delay: `/nav ini HazardReactionMinMs 0` and `/nav ini HazardReactionMaxMs 200`.
+
+## The Hazards panel
+
+**Tools tab → Hazards** in the MQ2Nav window (`/nav ui`):
+
+* Apply hazards to pathing, overlay and map toggles.
+* Snapshot stats (hazards, navmesh polygons affected, rebuild time) and whether you're inside a hazard right now.
+* Autonomy on/off, mover state, tuning, the pause commands, and the escape points considered last time with their scores.
+* **Avoid current target**: adds a rule for your target's name with default radii.
+* The rule table (enable, remove), tracked spawns with distances, and pathing tuning.
+
+## Settings
+
+Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under `[Settings]`.
+
+=== "Pathing"
+    | Key | Default | Meaning |
+    |---|---|---|
+    | `HazardsEnabled` | 1 | Apply hazards to path calculations at all |
+    | `HazardDefaultHard` | 15 | Hard radius when a rule doesn't give one |
+    | `HazardDefaultSoft` | 25 | Soft radius when a rule doesn't give one |
+    | `HazardRampageMargin` | 5 | Added to melee range for `rampage` radii |
+    | `HazardSoftCostMult` | 6 | Strongest penalty in the soft ring (near the hard radius) |
+    | `HazardBoundaryCostMult` | 3 | Penalty for navmesh polygons touching a hard radius |
+    | `HazardInsideCostMult` | 20 | Penalty for crossing the hazard you're leaving |
+    | `HazardHeightExtent` | 15 | Hazards only affect floors within this height (bridges, multiple levels) |
+    | `HazardPostCheckIterations` | 4 | Reroute attempts when a straightened path still clips a hard radius |
+
+=== "Tracking"
+    | Key | Default | Meaning |
+    |---|---|---|
+    | `HazardRefreshMs` | 200 | How often tracked hazards are updated |
+    | `HazardRescanMs` | 1000 | How often the zone is rescanned for new matches |
+    | `HazardMoveEpsilon` | 1.0 | A hazard must move this far before paths are recalculated |
+    | `HazardHeadingEpsilonDeg` | 5 | A spawn with an arc must turn this much before paths are recalculated |
+
+=== "Autonomy"
+    | Key | Default | Meaning |
+    |---|---|---|
+    | `HazardReactionMinMs` / `HazardReactionMaxMs` | 250 / 1200 | Random reaction time before moving |
+    | `HazardRetargetMinMs` | 1500 | Minimum time between autonomous moves (being inside a hard radius overrides it) |
+    | `HazardEvadeSoft` | 0 | Also move when only inside the soft radius |
+    | `HazardCandidateCount` | 12 | Escape points considered |
+    | `HazardCandidateRandomWeight` | 0.15 | How much randomness goes into the choice |
+    | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |
+    | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
+    | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
+    | `HazardPauseMacro` | 1 | `/mqpause` a running macro during the move |
+    | `HazardPauseCWTN` | 1 | Pause the CWTN class plugin during the move |
+    | `HazardCWTNPauseCommand` | `/{class} pause on` | |
+    | `HazardCWTNResumeCommand` | `/{class} pause off` | |
+    | `HazardMoveStartCommands` | stick/moveto/afollow off | `;`-separated |
+    | `HazardMoveEndCommands` | *(none)* | `;`-separated; `<none>` in the INI means empty |
+
+=== "Display"
+    | Key | Default | Meaning |
+    |---|---|---|
+    | `HazardShowOverlay` | 1 | Rings in the world |
+    | `HazardShowMap` | 1 | Rings on the map |
+    | `HazardMapLayer` | 3 | MQ2Map layer for the rings |
+
+### Saved rules
+
+Rules and the autonomy switch are stored per zone in `MQ2Nav.ini`:
+
+```ini
+[Hazards:sseru]
+Autonomy=1
+Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1
+Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1
+```
+
+Fields: mode, name, type, hard, soft, arc center, arc width, inside, sticky, enabled. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
+
+## Limits and troubleshooting
+
+* **"No path around hazard …" while standing right next to one.** Hazards work on navmesh polygons, and open areas can have very large ones. Nav first tries to bend the path around the hazard with an extra waypoint; if no walkable detour exists, it gives up. Building the zone's mesh with a smaller cell/tile size helps.
+* **A hazard on the floor above or below affects you.** Lower `HazardHeightExtent`.
+* **Nothing is tracked.** `/nav avoid list` shows tracked spawns per rule. Check the name (it's a substring, not a spawn search) and the type; `/nav hazard rescan` forces a rescan.
+* **Navigation fails to a mob that is itself a hazard.** That's intended: use `distance=` (see above), an arc, or `noavoid`.
+* More than 63 hazards at once: the ones past 63 can't be "fled" through when you're inside them.
+
+## See also
+
+* [/nav avoid](cmd-nav-avoid.md), [/nav hazard](cmd-nav-hazard.md)
+* [Ledge drop links](drop-links.md)
+* [Hazard API for plugin authors](api-hazards.md)

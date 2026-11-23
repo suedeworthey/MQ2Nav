@@ -1,6 +1,29 @@
 MQ2Nav Changelog
 ================
 
+Unreleased
+----------
+
+### Highlights & New Features
+
+**Hazard avoidance** (see [docs/hazards.md](docs/hazards.md))
+Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] [soft=<n>] [arc=...] [type=...]`. Every path, including path length and reachability queries from other plugins, routes around hazards: never inside the hard radius, preferably outside the soft radius. Hazards are tracked as they move, despawn, or get renamed, and arcs follow the spawn's facing. Rules are saved per zone; `noavoid` ignores them for one command.
+
+**Hazard autonomy**
+`/nav hazard on` makes MQ2Nav walk you out of a hazard on its own, after a human-like reaction time and to a varied spot. Stick, follow, a running macro and the CWTN class plugin are paused while moving, and the interrupted `/nav` command resumes afterwards.
+
+**Ledge drop links** (see [docs/drop-links.md](docs/drop-links.md))
+New *Drop* and *Drop (levitate)* connection areas in MeshGenerator: one-way shortcuts off ledges that are only taken when the fall is within `MaxSafeDropHeight` or while levitating.
+
+**searchradius / searchorigin options**
+Restrict a path to navmesh within a radius of a point, e.g. to keep pulls inside a camp.
+
+### Plugin API
+
+* `NavAPI` gained hazard methods (check `nav::NavSupportsAPIVersion(2)` before using them) and the `HazardMoveStarted` / `HazardMoveFinished` observer events. See [docs/api-hazards.md](docs/api-hazards.md).
+* `NavFailed` is now also sent when a hazard blocks an active path.
+* `NavigationOptions` gained `searchRadius` / `searchOrigin`; plugins that read `NavCommandState` must be rebuilt.
+
 1.3.0
 -----
 

@@ -1,0 +1,66 @@
+---
+tags:
+  - plugin-api
+---
+
+# Hazard API for plugin authors
+
+Plugins reach MQ2Nav through `nav::NavAPI` (`PluginAPI.h`):
+
+```cpp
+#include "../MQ2Nav/PluginAPI.h"
+
+nav::NavAPI* navapi = static_cast<nav::NavAPI*>(GetPluginInterface("MQ2Nav"));
+```
+
+Path queries such as `GetPathLength` and `IsDestinationReachable` already respect hazards, so pull and reachability checks need no changes.
+
+## Check the version first
+
+The hazard methods were added after the original interface. Calling one on an MQ2Nav build that doesn't have it would crash, so check once:
+
+```cpp
+bool hazardsSupported = nav::NavSupportsAPIVersion(2);
+```
+
+`NavSupportsAPIVersion` calls the `GetNavAPIVersion` export. Re-check if MQ2Nav is reloaded (the interface pointer changes).
+
+## Methods
+
+| Method | Description |
+|---|---|
+| `int AddHazardRule(std::string_view spec, bool persist)` | Adds an avoid rule. `spec` takes the same arguments as `/nav avoid add`, e.g. `"\"a swirling void\" type=untargetable hard=15 soft=25"`. `persist=false` keeps it out of the INI (gone on zone change or unload). Returns the rule id, or -1 if the spec is invalid. |
+| `bool RemoveHazardRule(int ruleId)` | Removes a rule. |
+| `void ClearHazardRules()` | Removes the non-persisted rules added through the API. The user's own rules stay. |
+| `int GetHazardRuleCount()` | Rules in the current zone. |
+| `int GetHazardRuleSpec(int index, char* buffer, size_t size)` | Describes rule `index`; returns its id or -1. |
+| `bool IsPlayerInsideHazard()` | Inside any hard radius right now. |
+| `float GetHazardDistance(const glm::vec3& eqPos)` | 2D distance from an EQ `(x, y, z)` to the nearest hard radius: `< 0` inside, `FLT_MAX` if none nearby. |
+| `void SetHazardAutonomy(bool)`, `bool IsHazardAutonomyEnabled()` | Autonomy for the current zone (saved). |
+| `bool IsHazardMoveActive()` | MQ2Nav is moving the character out of a hazard right now. |
+
+## Staying out of the way during autonomous moves
+
+While an autonomous move runs, don't steer the character (stick, moveto, follow, `/nav`) and don't start casts with a cast bar: moving would interrupt them. The simplest way is to poll once per pulse:
+
+```cpp
+if (hazardsSupported && navapi->IsHazardMoveActive())
+    return; // MQ2Nav resumes any nav command it interrupted when it's done
+```
+
+Or register an observer (`RegisterNavObserver`) and handle the events:
+
+| Event | When |
+|---|---|
+| `NavObserverEvent::HazardMoveStarted` | MQ2Nav started moving out of a hazard. The command state's `tag` is `"hazard"`. |
+| `NavObserverEvent::HazardMoveFinished` | The move ended for any reason: arrived, canceled, failed, or replaced by another command. |
+
+Around these you'll also see the usual `NavCanceled` for an interrupted command, `NavStarted` / `NavDestinationReached` with `tag == "hazard"`, and `NavStarted` again when the interrupted command resumes.
+
+## NavFailed mid-path
+
+`NavFailed` used to mean "failed to start". It is now also sent when a hazard moves into the way of an active path and no route around it exists; navigation stops and the character stands still.
+
+## Data layout note
+
+`NavigationOptions` gained `searchRadius` and `searchOrigin` in this version, which changes the layout of `NavCommandState`. Plugins that read observer command state must be rebuilt against this `PluginAPI.h`.
