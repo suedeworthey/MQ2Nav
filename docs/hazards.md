@@ -94,6 +94,9 @@ Some mechanics are the opposite: stand *in* something (a safe circle, behind the
 
 Seek zones are shown in green (pale green for the inner `soft` limit). They don't change paths at all; they only matter with **autonomy** on. After you've been outside a seek zone for half a second (`HazardSeekGraceMs`), nav moves you to a varied spot inside it, after the usual reaction time. If the zone moves or turns on the way, it picks a new spot.
 
+* Seeking waits while any other navigation command is running. Your own `/nav`, or a plugin's, always wins, so you can still walk away from a seek zone.
+* With several seek rules whose zones don't overlap, nav stays in the one you're in. It only moves for another if a spot satisfies both.
+
 Avoid rules always take priority:
 
 * Nav never walks into an avoid hazard to reach a seek zone, and leaves the seek move if one lands on you.

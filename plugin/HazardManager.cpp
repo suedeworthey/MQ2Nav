@@ -620,8 +620,22 @@ void HazardManager::RefreshInstances()
 
 		if (inst.ground)
 		{
-			MQGroundSpawn ground = (rule && rule->enabled) ? GetGroundSpawnByID(static_cast<int>(inst.spawnId)) : MQGroundSpawn{};
-			if (!ground)
+			// Walk the ground item list directly: GetGroundSpawnByID would reset MQ's shared ground search
+			// (breaking ${Ground} iteration and /itemtarget) and honor /zfilter, unlike Rescan.
+			EQGroundItem* pItem = nullptr;
+			if (rule && rule->enabled && pItemList)
+			{
+				for (EQGroundItem* p = pItemList->Top; p; p = p->pNext)
+				{
+					if (static_cast<uint32_t>(p->DropID) == inst.spawnId)
+					{
+						pItem = p;
+						break;
+					}
+				}
+			}
+
+			if (!pItem)
 			{
 				it = m_instances.erase(it);
 				m_dirty = true;
@@ -629,13 +643,12 @@ void HazardManager::RefreshInstances()
 				continue;
 			}
 
-			CVector3 pos = ground.Position();
-			glm::vec3 eqPos{ pos.X, pos.Y, pos.Z };
+			glm::vec3 eqPos{ pItem->X, pItem->Y, pItem->Z };
 			if (glm::distance(eqPos, inst.eqPos) > 0.05f)
 				m_overlayDirty = true;
 			inst.eqPos = eqPos;
-			inst.floorHeight = pos.Z;
-			inst.heading = ground.Heading();
+			inst.floorHeight = pItem->Z;
+			inst.heading = pItem->Heading;
 			ResolveRadii(inst, *rule, nullptr);
 
 			if (glm::distance(inst.eqPos, inst.pathedPos) > settings.hazard_move_epsilon
@@ -1109,12 +1122,12 @@ bool HazardManager::RemoveRule(int id)
 	return true;
 }
 
-int HazardManager::RemoveRulesByPattern(std::string_view pattern)
+int HazardManager::RemoveRulesByPattern(std::string_view pattern, const HazardMode* mode)
 {
 	std::vector<int> ids;
 	for (const HazardRule& rule : m_rules)
 	{
-		if (mq::ci_equals(rule.pattern, pattern))
+		if (mq::ci_equals(rule.pattern, pattern) && (!mode || rule.mode == *mode))
 			ids.push_back(rule.id);
 	}
 	for (int id : ids)
@@ -1461,15 +1474,18 @@ bool HazardManager::HandleCommand(const char* line)
 
 			if (IsNumber(arg))
 			{
-				if (RemoveRule(GetIntFromString(arg, 0)))
-					SPDLOG_INFO("Removed hazard rule {}", arg);
-				else
-					SPDLOG_ERROR("No hazard rule with id {}", arg);
+				int id = GetIntFromString(arg, 0);
+				const HazardRule* rule = FindRule(id);
+				if (!rule || rule->mode != mode)
+					SPDLOG_ERROR("No {} rule with id {}", cmd, arg);
+				else if (RemoveRule(id))
+					SPDLOG_INFO("Removed {} rule {}", cmd, arg);
 			}
 			else
 			{
-				int removed = RemoveRulesByPattern(arg);
-				SPDLOG_INFO("Removed {} hazard rule(s) for \"{}\"", removed, arg);
+				// only this mode: "/nav seek remove Boss" must not drop the avoid rule for the same boss
+				int removed = RemoveRulesByPattern(arg, &mode);
+				SPDLOG_INFO("Removed {} {} rule(s) for \"{}\"", removed, cmd, arg);
 			}
 			return true;
 		}
@@ -1477,8 +1493,12 @@ bool HazardManager::HandleCommand(const char* line)
 		if (!_stricmp(sub, "enable") || !_stricmp(sub, "disable"))
 		{
 			bool enable = !_stricmp(sub, "enable");
-			if (!SetRuleEnabled(GetIntFromString(arg, 0), enable))
-				SPDLOG_ERROR("No hazard rule with id {}", arg);
+			int id = GetIntFromString(arg, 0);
+			const HazardRule* rule = FindRule(id);
+			if (!rule || rule->mode != mode)
+				SPDLOG_ERROR("No {} rule with id {}", cmd, arg);
+			else
+				SetRuleEnabled(id, enable);
 			return true;
 		}
 

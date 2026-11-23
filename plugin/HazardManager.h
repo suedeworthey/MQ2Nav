@@ -133,7 +133,7 @@ public:
 
 	int AddRule(HazardRule rule);                  // returns the new rule id
 	bool RemoveRule(int id);
-	int RemoveRulesByPattern(std::string_view pattern);
+	int RemoveRulesByPattern(std::string_view pattern, const HazardMode* mode = nullptr);
 	// transientOnly: only rules added through the API. mode: only rules of that mode (null = all)
 	void ClearRules(bool transientOnly = false, const HazardMode* mode = nullptr);
 	bool SetRuleEnabled(int id, bool enabled);

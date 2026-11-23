@@ -210,7 +210,7 @@ void HazardMover::OnPulse()
 		if (m_resume && now - m_resumeSavedAt > 30s)
 			m_resume.reset();
 
-		if (!snapshot || now < m_suppressedUntil || now < m_noEscapeUntil)
+		if (!snapshot || now < m_suppressedUntil)
 		{
 			m_seekUnsatisfied = false;
 			return;
@@ -232,6 +232,9 @@ void HazardMover::OnPulse()
 		int index = FindHazardToEscape(*snapshot, meshPos, &breach);
 		if (index >= 0)
 		{
+			if (now < m_noEscapeUntil)
+				return;
+
 			// a hard breach always gets a reaction; soft-only evasion respects the retarget throttle
 			if (!breach && now - m_lastMoveStart < std::chrono::milliseconds(settings.hazard_retarget_min_ms))
 				return;
@@ -242,13 +245,19 @@ void HazardMover::OnPulse()
 		}
 		m_lastFailedSpawnId = 0;
 
-		// then getting into a seek zone, after being outside it for the grace period
-		int seekIndex = FindSeekTarget(*snapshot, meshPos);
+		// Then getting into a seek zone, after being outside it for the grace period. Never while another
+		// navigation command is running: the player (or a plugin) going somewhere wins over seeking,
+		// otherwise the two would keep interrupting each other.
+		int seekIndex = g_mq2Nav->IsActive() ? -1 : FindSeekTarget(*snapshot, meshPos);
 		if (seekIndex < 0)
 		{
 			m_seekUnsatisfied = false;
+			m_lastSeekFailedSpawnId = 0;
 			return;
 		}
+
+		if (now < m_noSeekUntil)
+			return;
 
 		if (!m_seekUnsatisfied)
 		{
@@ -278,7 +287,8 @@ void HazardMover::OnPulse()
 		// an avoid breach always wins over a pending seek
 		bool breach = false;
 		int index = FindHazardToEscape(*snapshot, meshPos, &breach);
-		int seekIndex = index < 0 && m_pendingSeek ? FindSeekTarget(*snapshot, meshPos) : -1;
+		// (a navigation command started meanwhile cancels a pending seek)
+		int seekIndex = index < 0 && m_pendingSeek && !g_mq2Nav->IsActive() ? FindSeekTarget(*snapshot, meshPos) : -1;
 		if (index < 0 && seekIndex < 0)
 		{
 			m_state = State::Idle; // it moved away (or we did)
@@ -462,6 +472,8 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 			if (static_cast<int>(j) == hazardIndex)
 				continue;
 			const HazardEntry& other = snapshot.hazards[j];
+			if (other.mode != HazardMode::Avoid)
+				continue; // seek zones are places we *want* to be (see SeekBonus)
 			if (std::fabs(candidateMesh.y - other.height) > heightExtent)
 				continue;
 			otherDistance = std::min(otherDistance, hazard::DistanceToShape(other.shape, c2, other.hardRadius));
@@ -556,6 +568,31 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 	const HazardEntry& zone = snapshot.hazards[seekIndex];
 	const glm::vec3 meshPos = PlayerMeshPosition();
 	const float heightExtent = settings.hazard_height_extent;
+
+	// Seek rules we already satisfy must stay satisfied, so zones that don't overlap can't make us
+	// shuttle between them: we keep the one we're in unless a spot satisfies both.
+	auto ruleSatisfiedAt = [&](int ruleId, const glm::vec3& pos)
+	{
+		for (size_t i = 0; i < snapshot.hazards.size(); ++i)
+		{
+			if (snapshot.hazards[i].mode == HazardMode::Seek && snapshot.hazards[i].ruleId == ruleId
+				&& snapshot.SatisfiesSeek(i, pos, heightExtent))
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	std::vector<int> keepRules;
+	for (const HazardEntry& h : snapshot.hazards)
+	{
+		if (h.mode == HazardMode::Seek && h.ruleId != zone.ruleId
+			&& std::find(keepRules.begin(), keepRules.end(), h.ruleId) == keepRules.end()
+			&& ruleSatisfiedAt(h.ruleId, meshPos))
+		{
+			keepRules.push_back(h.ruleId);
+		}
+	}
 	const float inner = zone.softRadius;
 	const float outer = zone.hardRadius;
 	const int count = settings.hazard_candidate_count;
@@ -589,6 +626,11 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 			continue;
 		if (snapshot.FindContaining(candidateMesh, heightExtent) >= 0)
 			continue; // never into an avoid hazard
+		if (std::any_of(keepRules.begin(), keepRules.end(),
+			[&](int ruleId) { return !ruleSatisfiedAt(ruleId, candidateMesh); }))
+		{
+			continue; // would leave a seek zone we're already in
+		}
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
 		float length = g_mq2Nav->GetNavigationPathLength(
@@ -609,19 +651,23 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 		}
 	}
 
-	(void)meshPos;
 	if (!found)
 	{
-		if (m_lastFailedSpawnId != zone.spawnId)
+		if (m_lastSeekFailedSpawnId != zone.spawnId)
 		{
-			SPDLOG_WARN("Hazard autonomy: no reachable spot in seek zone '{}' outside hazards", zone.name);
-			m_lastFailedSpawnId = zone.spawnId;
+			if (keepRules.empty())
+				SPDLOG_WARN("Hazard autonomy: no reachable spot in seek zone '{}' outside hazards", zone.name);
+			else
+				SPDLOG_INFO("Hazard autonomy: staying put; no spot in '{}' also keeps you in your current seek zone", zone.name);
+			m_lastSeekFailedSpawnId = zone.spawnId;
 		}
-		m_noEscapeUntil = clock::now() + std::chrono::milliseconds(std::max(1000, settings.hazard_retarget_min_ms));
+
+		// seek failures throttle seeking only; escaping avoid hazards is never delayed by them
+		m_noSeekUntil = clock::now() + std::chrono::milliseconds(std::max(1000, settings.hazard_retarget_min_ms));
 		return false;
 	}
 
-	m_lastFailedSpawnId = 0;
+	m_lastSeekFailedSpawnId = 0;
 	return BeginMove(best.eqPos, zone.name, true, zone.ruleId);
 }
 
