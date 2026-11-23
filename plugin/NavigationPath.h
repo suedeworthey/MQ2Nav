@@ -106,6 +106,7 @@ public:
 	void SetHazards(std::shared_ptr<const HazardSnapshot> hazards, uint64_t demotedMask = 0, float insideCostMult = 1.f);
 	void SetExemptPolys(dtPolyRef start, dtPolyRef end) { m_exemptStart = start; m_exemptEnd = end; }
 	void AddExtraBlocked(dtPolyRef ref) { m_extraBlocked.insert(ref); }
+	void ClearExtraBlocked() { m_extraBlocked.clear(); }
 	void ClearPathLocalState();
 
 	void SetDropRules(bool enabled, bool levitating, float maxSafeDrop, bool requireLevitate)

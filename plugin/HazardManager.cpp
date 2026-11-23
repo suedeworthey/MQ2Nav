@@ -265,6 +265,11 @@ void HazardManager::Initialize()
 			for (Instance& inst : m_instances)
 				inst.polysValid = false;
 			m_dirty = true;
+
+			// The published snapshot holds poly refs of the old mesh, and the active path repaths on this
+			// same signal: republish now (we connect before any path does, so this runs first).
+			RebuildSnapshot();
+			m_overlayDirty = true;
 		});
 	}
 
@@ -464,7 +469,12 @@ bool HazardManager::RuleMatches(const HazardRule& rule, PlayerClient* pSpawn) co
 		return false;
 	}
 
-	if (rule.spawnType != -1 && static_cast<int>(GetSpawnType(pSpawn)) != rule.spawnType)
+	const int spawnType = static_cast<int>(GetSpawnType(pSpawn));
+	if (rule.spawnType != -1 && spawnType != rule.spawnType)
+		return false;
+
+	// a dead hazard isn't one ("Lord Boss's corpse" still contains "Lord Boss"), unless type=corpse
+	if (rule.spawnType == -1 && spawnType == static_cast<int>(CORPSE))
 		return false;
 
 	return true;
@@ -683,6 +693,16 @@ void HazardManager::RefreshInstances()
 			continue;
 		}
 
+		// died: a corpse is never a hazard (sticky or not), unless the rule asks for corpses
+		if (GetSpawnType(pSpawn) == CORPSE && rule->spawnType != static_cast<int>(CORPSE))
+		{
+			SPDLOG_DEBUG("Hazard: {} ({}) died - dropping", inst.name, inst.spawnId);
+			it = m_instances.erase(it);
+			m_dirty = true;
+			m_overlayDirty = true;
+			continue;
+		}
+
 		// same object, changed identity (renamed/retyped to defeat matching)
 		int race = pSpawn->GetRace();
 		if (inst.name != pSpawn->Name || inst.type != pSpawn->Type || inst.race != race)
@@ -693,6 +713,7 @@ void HazardManager::RefreshInstances()
 					inst.name, inst.spawnId, pSpawn->Name, rule->id);
 				it = m_instances.erase(it);
 				m_dirty = true;
+				m_overlayDirty = true;
 				continue;
 			}
 
@@ -1280,8 +1301,18 @@ bool ParseModeName(std::string_view text, HazardMode& out)
 // mustn't fire triggers by default, or anyone could walk the character into a hazard by typing the text.
 bool IsPlayerChatLine(std::string_view line)
 {
+	// your own chat ("You say, ...", "You tell ...") - but not "You feel the ground tremble", which
+	// is how many encounter emotes address you
+	static constexpr std::string_view ownChat[] = {
+		"You say,", "You say out of character,", "You shout,", "You auction,", "You tell ", "You told ",
+	};
+	for (std::string_view prefix : ownChat)
+	{
+		if (mq::ci_starts_with(line, prefix))
+			return true;
+	}
 	if (mq::ci_starts_with(line, "You "))
-		return true;
+		return false;
 
 	size_t space = line.find(' ');
 	if (space == std::string_view::npos || space == 0)

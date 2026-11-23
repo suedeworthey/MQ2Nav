@@ -515,6 +515,37 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 			&& count > 0 && polys[count - 1] == endRef;
 	};
 
+	// The path from before the last round of corridor blocking. If blocking walls off the destination
+	// (e.g. the clipped polygon is the only bridge), fall back to bending that path with detour waypoints.
+	std::unique_ptr<StraightPath> preBlockPath;
+
+	auto detourOnly = [&](std::unique_ptr<StraightPath> path) -> std::unique_ptr<StraightPath>
+	{
+		m_filter.ClearExtraBlocked();
+		for (int detours = 0; ; ++detours)
+		{
+			int crossed = -1;
+			int crossedSeg = -1;
+			for (int i = 0; i + 1 < path->length && crossed < 0; ++i)
+			{
+				if (path->flags[i] & DT_STRAIGHTPATH_OFFMESH_CONNECTION)
+					crossed = hazards->FindContaining(path->verts[i + 1], heightExtent, demotedMask);
+				else
+					crossed = hazards->FindCrossing(path->verts[i], path->verts[i + 1], heightExtent, demotedMask);
+				crossedSeg = i;
+			}
+			if (crossed < 0)
+				return path;
+
+			const bool linkSegment = (path->flags[crossedSeg] & DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0;
+			if (linkSegment || detours >= MAX_HAZARD_DETOURS
+				|| !TryHazardDetour(*path, crossedSeg, *hazards, crossed, demotedMask, extents))
+			{
+				return failHazard(fmt::format("No path around hazard '{}'", hazards->hazards[crossed].name));
+			}
+		}
+	};
+
 	for (int hazardAttempt = 0; ; ++hazardAttempt)
 	{
 		int numPolys = 0;
@@ -578,6 +609,9 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 		{
 			SPDLOG_DEBUG("findPath from {} to {} failed.", startPos, goal);
 
+			if (hazards && preBlockPath)
+				return detourOnly(std::move(preBlockPath));
+
 			if (hazards && reachableIgnoringHazards())
 				return failHazard("No path to the destination that stays outside hazards");
 
@@ -605,6 +639,10 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 		{
 			// Partial path, did not find path to target
 			SPDLOG_DEBUG("findPath from {:.2f} to {:.2f} returned a partial result.", startPos, endPos);
+
+			// our own corridor blocking walled it off: bend the earlier path instead
+			if (hazards && preBlockPath)
+				return detourOnly(std::move(preBlockPath));
 
 			// hazards may be what walls off the destination
 			if (hazards && reachableIgnoringHazards())
@@ -691,6 +729,7 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 				if (blockedAny)
 				{
 					SPDLOG_DEBUG("Path crosses hazard '{}', rerouting (attempt {})", hit.name, hazardAttempt + 1);
+					preBlockPath = std::move(path);
 					repath = true;
 					break;
 				}
@@ -1161,15 +1200,18 @@ bool NavPathFilter::IsDropAllowed(const dtMeshTile* tile, const dtPoly* poly) co
 	if (!m_dropLinksEnabled)
 		return false;
 
+	// a link placed landing-first would "drop" upward: levitation can't climb either, so never take it
+	float drop = GetOffMeshLinkDrop(tile->verts, poly->verts);
+	if (drop <= 0.f)
+		return false;
+
 	if (m_levitating)
 		return true;
 
 	if (m_dropsRequireLevitate || poly->getArea() == static_cast<uint8_t>(PolyArea::LevDrop))
 		return false;
 
-	// a link placed landing-first would "drop" upward: never take that without levitation
-	float drop = GetOffMeshLinkDrop(tile->verts, poly->verts);
-	return drop > 0.f && drop <= m_maxSafeDrop;
+	return drop <= m_maxSafeDrop;
 }
 
 bool NavPathFilter::passFilter(const dtPolyRef ref, const dtMeshTile* tile, const dtPoly* poly) const

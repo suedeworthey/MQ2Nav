@@ -92,6 +92,7 @@ private:
 	clock::time_point m_lastMoveStart;     // retarget throttle
 	clock::time_point m_noEscapeUntil;     // after "no safe spot": don't search again before this
 	clock::time_point m_noSeekUntil;       // after "no reachable seek spot": same, for seeking
+	clock::time_point m_nextReplan;        // while moving: earliest retry after a replan found nothing
 	uint32_t m_lastSeekFailedSpawnId = 0;
 	clock::time_point m_moveDeadline;      // give up on a move that doesn't arrive by then
 	uint32_t m_pendingSpawnId = 0;

@@ -113,7 +113,12 @@ void HazardMover::Initialize()
 void HazardMover::Shutdown()
 {
 	if (m_moveActive)
+	{
+		// observers are promised one Finished per Started, also when MQ2Nav unloads mid-move
+		m_moveActive = false;
 		RunEndCommands();
+		g_mq2Nav->DispatchNavEvent(nav::NavObserverEvent::HazardMoveFinished);
+	}
 
 	m_endedConn.Disconnect();
 	m_keyConn.Disconnect();
@@ -135,8 +140,16 @@ void HazardMover::OnBeginZone()
 void HazardMover::SetEnabled(bool enabled)
 {
 	m_enabled = enabled;
-	if (!enabled && m_state == State::Pending)
+	if (enabled)
+		return;
+
+	if (m_state == State::Pending)
 		m_state = State::Idle;
+
+	// OnPulse stops watching the move once autonomy is off, so end it now: otherwise a move whose
+	// path ends without a reset would leave IsHazardMoveActive() (and the paused macro/CWTN) stuck.
+	if (m_moveActive && !m_finishPending)
+		AbortMove(NavEndReason::Canceled);
 }
 
 const char* HazardMover::GetStateName() const
@@ -360,6 +373,10 @@ void HazardMover::OnPulse()
 		if (!snapshot || now - m_lastMoveStart <= 500ms)
 			return;
 
+		// a replan that found nothing isn't retried every frame (each one paths a dozen candidates)
+		if (now < m_nextReplan)
+			return;
+
 		const float heightExtent = settings.hazard_height_extent;
 		glm::vec3 targetMesh{ m_moveTarget.x, m_moveTarget.z, m_moveTarget.y };
 
@@ -371,7 +388,8 @@ void HazardMover::OnPulse()
 			if (index >= 0 && breach)
 			{
 				SPDLOG_DEBUG("Hazard autonomy: hazard on the way into the seek zone, getting out first");
-				PlanAndStart(*snapshot, index, breach);
+				if (!PlanAndStart(*snapshot, index, breach))
+					m_nextReplan = now + 1s;
 				return;
 			}
 
@@ -397,7 +415,8 @@ void HazardMover::OnPulse()
 				if (seekIndex >= 0)
 				{
 					SPDLOG_DEBUG("Hazard autonomy: seek spot moved, replanning");
-					PlanSeek(*snapshot, seekIndex);
+					if (!PlanSeek(*snapshot, seekIndex))
+						m_nextReplan = now + 1s;
 				}
 			}
 			return;
@@ -411,7 +430,8 @@ void HazardMover::OnPulse()
 			if (index >= 0)
 			{
 				SPDLOG_DEBUG("Hazard autonomy: escape point is no longer safe, replanning");
-				PlanAndStart(*snapshot, index, breach);
+				if (!PlanAndStart(*snapshot, index, breach))
+					m_nextReplan = now + 1s;
 			}
 		}
 		return;
