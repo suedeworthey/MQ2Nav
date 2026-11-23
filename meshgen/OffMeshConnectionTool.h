@@ -76,4 +76,13 @@ private:
 	DropLinkStats m_dropStats;
 	bool m_dropSearched = false;
 	int m_dropHighlight = -1;
+	std::string m_dropMessage;
+
+	// what the preview was computed for; it's dropped when the geometry or mesh is replaced
+	const void* m_dropGeom = nullptr;
+	const void* m_dropMesh = nullptr;
+
+	void ClearDropPreview();
+	void ValidateDropPreview();
+	void RebuildTiles(std::vector<dtTileRef> tiles);
 };

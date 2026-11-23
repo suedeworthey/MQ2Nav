@@ -22,6 +22,10 @@ constexpr int MAX_PATH_POLYS = 1024;
 constexpr int MAX_STRAIGHT_POINTS = 256;
 constexpr int MAX_SAMPLES_PER_EDGE = 64;
 
+// The walking-route search only has to tell "short" from "long or none": a small node budget keeps
+// a zone-wide run fast. Running out of nodes means a long route, which is a shortcut anyway.
+constexpr int WALK_QUERY_MAX_NODES = 2048;
+
 // InputGeom::raycastMesh only hits triangles facing the ray, so cast both ways: anything in
 // between, whichever way it faces, blocks the segment.
 bool SegmentBlocked(InputGeom& geom, const glm::vec3& a, const glm::vec3& b)
@@ -32,6 +36,30 @@ bool SegmentBlocked(InputGeom& geom, const glm::vec3& a, const glm::vec3& b)
 		return true;
 	src = b; dst = a;
 	return geom.raycastMesh(glm::value_ptr(src), glm::value_ptr(dst), t);
+}
+
+// Can the character's body (radius x height) move straight from `from` to `to` (xz), standing at
+// `baseY`? Rays at three heights (from `lowOffset` above the base to head height), each at the
+// centre line and both shoulders.
+bool BodyPassageClear(InputGeom& geom, const glm::vec3& from, const glm::vec3& to, const glm::vec3& side,
+	float baseY, float lowOffset, float bodyHeight)
+{
+	const float heights[] = { baseY + lowOffset, baseY + bodyHeight * 0.5f, baseY + bodyHeight - 0.25f };
+	const float offsets[] = { 0.f, -1.f, 1.f };
+
+	for (float y : heights)
+	{
+		for (float o : offsets)
+		{
+			glm::vec3 a(from.x, y, from.z);
+			glm::vec3 b(to.x, y, to.z);
+			a += side * o;
+			b += side * o;
+			if (SegmentBlocked(geom, a, b))
+				return false;
+		}
+	}
+	return true;
 }
 
 // An edge is a ledge candidate when nothing is connected to it: no neighbour polygon in the tile
@@ -139,6 +167,22 @@ bool NearExisting(const std::vector<glm::vec3>& starts, const std::vector<glm::v
 
 } // namespace
 
+std::string GeneratedDropLinkName(float height)
+{
+	return std::string(DROP_LINK_GENERATED_PREFIX) + " " + std::to_string(static_cast<int>(std::lround(height)));
+}
+
+// exactly "auto drop <digits>": a hand-made "auto drop tower" isn't ours
+bool IsGeneratedDropLinkName(std::string_view name)
+{
+	const std::string_view prefix = DROP_LINK_GENERATED_PREFIX;
+	if (name.size() < prefix.size() + 2 || name.substr(0, prefix.size()) != prefix || name[prefix.size()] != ' ')
+		return false;
+
+	std::string_view number = name.substr(prefix.size() + 1);
+	return std::all_of(number.begin(), number.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 std::vector<DropLinkCandidate> GenerateDropLinks(
 	const dtNavMesh& navMesh,
 	InputGeom& geom,
@@ -155,7 +199,7 @@ std::vector<DropLinkCandidate> GenerateDropLinks(
 		return result;
 
 	std::unique_ptr<dtNavMeshQuery, void(*)(dtNavMeshQuery*)> query(dtAllocNavMeshQuery(), dtFreeNavMeshQuery);
-	if (!query || dtStatusFailed(query->init(&navMesh, NAVMESH_QUERY_MAX_NODES)))
+	if (!query || dtStatusFailed(query->init(&navMesh, WALK_QUERY_MAX_NODES)))
 		return result;
 
 	// walkable floor only: existing links (all drops carry Disabled) don't count as a walking route
@@ -217,6 +261,9 @@ std::vector<DropLinkCandidate> GenerateDropLinks(
 					outward = -outward;
 				const glm::vec3 out3(outward.x, 0.f, outward.y);
 
+				// along the ledge, scaled to the shoulders (a bit inside the radius: brushing a wall is fine)
+				const glm::vec3 side = glm::vec3(edge2.x, 0.f, edge2.y) * (radius * 0.8f);
+
 				const int samples = std::clamp(static_cast<int>(edgeLen / settings.sampleSpacing), 1, MAX_SAMPLES_PER_EDGE);
 				for (int s = 0; s < samples; ++s)
 				{
@@ -246,33 +293,45 @@ std::vector<DropLinkCandidate> GenerateDropLinks(
 							continue;
 						++stats.landings;
 
-						// clearance: the body must fit through going out, and nothing may be between
-						// that point and the landing
-						const float sill = settings.sills ? settings.sillHeight : 0.f;
-						const float bodyY = start.y + sill + bodyHeight * 0.5f;
-						const glm::vec3 from(start.x, bodyY, start.z);
-						const glm::vec3 over(probe.x, bodyY, probe.z);
+						// connections may only span neighbouring tiles
+						int sx, sy, ex, ey;
+						navMesh.calcTileLoc(glm::value_ptr(start), &sx, &sy);
+						navMesh.calcTileLoc(glm::value_ptr(landing), &ex, &ey);
+						if (std::abs(sx - ex) > 1 || std::abs(sy - ey) > 1)
+							continue;
 
-						bool blocked = SegmentBlocked(geom, from, over)
-							|| SegmentBlocked(geom, over, landing + glm::vec3(0.f, 0.5f, 0.f));
-
-						// without the sill option, the ledge itself must be open (no railing or sill)
+						// The body (radius x height) must get out over the ledge: either straight out
+						// (nothing above a climbable step: no railing or sill), or with the sill option,
+						// over something no taller than "Highest sill".
 						bool overSill = false;
-						if (!blocked)
+						float passY = start.y;
+						bool clear = BodyPassageClear(geom, start, probe, side, start.y,
+							std::max(1.f, config.agentMaxClimb * 0.5f), bodyHeight);
+						if (!clear && settings.sills)
 						{
-							const float lowY = start.y + std::max(1.f, config.agentMaxClimb * 0.5f);
-							const bool lowBlocked = SegmentBlocked(geom,
-								glm::vec3(start.x, lowY, start.z), glm::vec3(probe.x, lowY, probe.z));
-							if (lowBlocked)
+							passY = start.y + settings.sillHeight;
+							clear = BodyPassageClear(geom, start, probe, side, passY, 0.25f, bodyHeight);
+							overSill = clear;
+						}
+
+						// and fall from there to the landing with nothing in between
+						if (clear)
+						{
+							const float fallTop = passY + bodyHeight * 0.5f;
+							const float offsets[] = { 0.f, -1.f, 1.f };
+							for (float o : offsets)
 							{
-								if (settings.sills)
-									overSill = true;
-								else
-									blocked = true;
+								glm::vec3 top(probe.x, fallTop, probe.z);
+								glm::vec3 bottom(probe.x, landing.y + 0.5f, probe.z);
+								if (SegmentBlocked(geom, top + side * o, bottom + side * o))
+								{
+									clear = false;
+									break;
+								}
 							}
 						}
 
-						if (blocked)
+						if (!clear)
 						{
 							++stats.blocked;
 							continue;
@@ -294,13 +353,6 @@ std::vector<DropLinkCandidate> GenerateDropLinks(
 							landed = true;
 							continue;
 						}
-
-						// connections may only span neighbouring tiles
-						int sx, sy, ex, ey;
-						navMesh.calcTileLoc(glm::value_ptr(start), &sx, &sy);
-						navMesh.calcTileLoc(glm::value_ptr(landing), &ex, &ey);
-						if (std::abs(sx - ex) > 1 || std::abs(sy - ey) > 1)
-							continue;
 
 						DropLinkCandidate candidate;
 						candidate.start = start;

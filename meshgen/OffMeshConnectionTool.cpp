@@ -27,6 +27,9 @@ OffMeshConnectionTool::OffMeshConnectionTool()
 
 OffMeshConnectionTool::~OffMeshConnectionTool()
 {
+	// the state outlives the tool: don't leave a hovered preview row highlighted
+	if (m_state)
+		m_state->m_dropHighlight = -1;
 }
 
 void OffMeshConnectionTool::init(NavMeshTool* meshTool)
@@ -240,6 +243,10 @@ void OffMeshConnectionTool::handleMenu()
 
 void OffMeshConnectionTool::DrawDropLinkGenerator()
 {
+	// set again below while a row is hovered
+	m_state->m_dropHighlight = -1;
+	m_state->ValidateDropPreview();
+
 	if (!ImGui::CollapsingHeader("Generate drop links"))
 		return;
 
@@ -282,10 +289,15 @@ void OffMeshConnectionTool::DrawDropLinkGenerator()
 	ImGui::EndDisabled();
 
 	ImGui::SameLine();
+	ImGui::BeginDisabled(!navMesh || m_meshTool->isBuildingTiles());
 	if (ImGui::Button("Remove generated links"))
 		RemoveGeneratedDropLinks();
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Delete every connection named \"%s ...\" (links added by this generator).", DROP_LINK_GENERATED_PREFIX);
+	ImGui::EndDisabled();
+	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		ImGui::SetTooltip("Delete every connection named \"%s <height>\" (links added by this generator).\nRename a link to keep it.", DROP_LINK_GENERATED_PREFIX);
+
+	if (!m_state->m_dropMessage.empty())
+		ImGui::TextWrapped("%s", m_state->m_dropMessage.c_str());
 
 	if (!m_state->m_dropSearched)
 		return;
@@ -311,13 +323,12 @@ void OffMeshConnectionTool::DrawDropLinkGenerator()
 	if (ImGui::SmallButton("Only Drop"))
 		for (auto& c : candidates) c.selected = !c.levitate;
 
-	m_state->m_dropHighlight = -1;
 	ImGui::BeginChild("DropCandidates", ImVec2(0, 200), true);
 	for (size_t i = 0; i < candidates.size(); ++i)
 	{
 		DropLinkCandidate& c = candidates[i];
 		ImGui::PushID(static_cast<int>(i));
-		std::string walk = c.walkDistance < 0.f ? std::string("no walking route") : fmt::format("walk {:.0f}", c.walkDistance);
+		std::string walk = c.walkDistance < 0.f ? std::string("long or no walk") : fmt::format("walk {:.0f}", c.walkDistance);
 		std::string label = fmt::format("{:.0f} ft{}{}, {} ({:.0f} {:.0f} {:.0f})", c.height,
 			c.levitate ? " levitate" : "", c.overSill ? " over sill" : "", walk,
 			c.start.x, c.start.z, c.start.y);
@@ -337,10 +348,7 @@ void OffMeshConnectionTool::DrawDropLinkGenerator()
 	ImGui::EndDisabled();
 	ImGui::SameLine();
 	if (ImGui::Button("Clear preview"))
-	{
-		candidates.clear();
-		m_state->m_dropSearched = false;
-	}
+		m_state->ClearDropPreview();
 }
 
 void OffMeshConnectionTool::FindDropLinks()
@@ -353,6 +361,9 @@ void OffMeshConnectionTool::FindDropLinks()
 	m_state->m_dropCandidates = GenerateDropLinks(*navMesh->GetNavMesh(), *geom, navMesh->GetNavMeshConfig(),
 		m_state->m_dropSettings, navMesh->GetConnections(), m_state->m_dropStats);
 	m_state->m_dropSearched = true;
+	m_state->m_dropGeom = geom;
+	m_state->m_dropMesh = navMesh->GetNavMesh().get();
+	m_state->m_dropMessage.clear();
 }
 
 void OffMeshConnectionTool::AddDropLinks()
@@ -362,7 +373,10 @@ void OffMeshConnectionTool::AddDropLinks()
 		return;
 
 	std::vector<dtTileRef> tiles;
-	for (const DropLinkCandidate& c : m_state->m_dropCandidates)
+	int added = 0, failed = 0;
+	auto& candidates = m_state->m_dropCandidates;
+
+	for (DropLinkCandidate& c : candidates)
 	{
 		if (!c.selected)
 			continue;
@@ -372,33 +386,39 @@ void OffMeshConnectionTool::AddDropLinks()
 		connection->end = c.end;
 		connection->areaType = static_cast<uint8_t>(c.levitate ? PolyArea::LevDrop : PolyArea::Drop);
 		connection->bidirectional = false;
-		connection->name = fmt::format("{} {:.0f}", DROP_LINK_GENERATED_PREFIX, c.height);
+		connection->name = GeneratedDropLinkName(c.height);
 		connection->valid = false;
 
 		OffMeshConnection* conn = navMesh->AddConnection(std::move(connection));
-		m_state->UpdateConnection(conn);
+		std::vector<dtTileRef> connTiles = m_state->UpdateConnection(conn);
 		if (!conn->valid)
 		{
+			// leave it in the preview (deselected) so it isn't silently lost
 			navMesh->DeleteConnectionById(conn->id);
+			c.selected = false;
+			++failed;
 			continue;
 		}
 
-		for (const glm::vec3& point : { c.start, c.end })
-		{
-			auto pointTiles = navMesh->GetTileRefsForPoint(point);
-			tiles.insert(tiles.end(), pointTiles.begin(), pointTiles.end());
-		}
+		// UpdateConnection returns the start tiles; the landing's tiles change too
+		auto endTiles = navMesh->GetTileRefsForPoint(c.end);
+		tiles.insert(tiles.end(), connTiles.begin(), connTiles.end());
+		tiles.insert(tiles.end(), endTiles.begin(), endTiles.end());
+		c.selected = true;
+		++added;
 	}
 
-	std::sort(tiles.begin(), tiles.end());
-	tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
-	if (!tiles.empty())
-		m_meshTool->RebuildTiles(tiles);
+	m_state->RebuildTiles(std::move(tiles));
 
-	// added ones are now connections; keep the ones that weren't selected for another look
-	auto& candidates = m_state->m_dropCandidates;
+	// added ones are now connections; what's left is unselected or failed
 	candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
 		[](const DropLinkCandidate& c) { return c.selected; }), candidates.end());
+
+	m_state->m_dropMessage = failed
+		? fmt::format("Added {} link(s). {} couldn't be added (no navmesh tile at an end, or the ends are more "
+			"than one tile apart); they're left unselected in the list.", added, failed)
+		: fmt::format("Added {} link(s).", added);
+
 	if (candidates.empty())
 		m_state->m_dropSearched = false;
 }
@@ -409,11 +429,10 @@ void OffMeshConnectionTool::RemoveGeneratedDropLinks()
 	if (!navMesh)
 		return;
 
-	const std::string_view prefix = DROP_LINK_GENERATED_PREFIX;
 	std::vector<uint32_t> ids;
 	for (const auto& conn : navMesh->GetConnections())
 	{
-		if (std::string_view(conn->name).substr(0, prefix.size()) == prefix)
+		if (IsGeneratedDropLinkName(conn->name))
 			ids.push_back(conn->id);
 	}
 
@@ -428,10 +447,8 @@ void OffMeshConnectionTool::RemoveGeneratedDropLinks()
 	if (std::find(ids.begin(), ids.end(), m_state->m_currentConnectionId) != ids.end())
 		reset();
 
-	std::sort(tiles.begin(), tiles.end());
-	tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
-	if (!tiles.empty())
-		m_meshTool->RebuildTiles(tiles);
+	m_state->RebuildTiles(std::move(tiles));
+	m_state->m_dropMessage = fmt::format("Removed {} generated link(s).", ids.size());
 }
 
 void OffMeshConnectionTool::handleClick(const glm::vec3& s, const glm::vec3& p, bool shift)
@@ -513,8 +530,42 @@ void OffMeshConnectionToolState::reset()
 	m_modified = false;
 }
 
+void OffMeshConnectionToolState::ClearDropPreview()
+{
+	m_dropCandidates.clear();
+	m_dropSearched = false;
+	m_dropHighlight = -1;
+	m_dropGeom = nullptr;
+	m_dropMesh = nullptr;
+}
+
+void OffMeshConnectionToolState::ValidateDropPreview()
+{
+	if (!m_dropSearched)
+		return;
+
+	// another zone was loaded or the mesh was rebuilt from scratch: the preview's coordinates are stale
+	auto navMesh = m_meshTool->GetNavMesh();
+	const void* mesh = navMesh ? navMesh->GetNavMesh().get() : nullptr;
+	if (m_meshTool->getInputGeom() != m_dropGeom || mesh != m_dropMesh)
+	{
+		ClearDropPreview();
+		m_dropMessage.clear();
+	}
+}
+
+void OffMeshConnectionToolState::RebuildTiles(std::vector<dtTileRef> tiles)
+{
+	std::sort(tiles.begin(), tiles.end());
+	tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+	if (!tiles.empty())
+		m_meshTool->RebuildTiles(tiles);
+}
+
 void OffMeshConnectionToolState::handleRender()
 {
+	ValidateDropPreview();
+
 	auto navMesh = m_meshTool->GetNavMesh();
 	const auto& connections = navMesh->GetConnections();
 

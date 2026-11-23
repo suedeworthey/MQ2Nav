@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 class dtNavMesh;
@@ -63,5 +64,9 @@ std::vector<DropLinkCandidate> GenerateDropLinks(
 	const std::vector<std::unique_ptr<OffMeshConnection>>& existing,
 	DropLinkStats& stats);
 
-// name given to generated connections, so they can be found (and removed) later
+// Generated connections are named "auto drop <height>", so they can be found (and removed) later.
+// Renaming one keeps it out of "Remove generated links".
 constexpr const char* DROP_LINK_GENERATED_PREFIX = "auto drop";
+
+std::string GeneratedDropLinkName(float height);
+bool IsGeneratedDropLinkName(std::string_view name);

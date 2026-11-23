@@ -42,8 +42,8 @@ Placing links by hand is fine for a few spots. For a whole zone, let MeshGenerat
 How it finds them: it walks every open edge of the navmesh (an edge with no walkable polygon next to it), probes a little past it, and looks for lower navmesh straight below. A spot becomes a link when:
 
 * the height difference is between the minimum and maximum drop height,
-* nothing in the zone geometry is in the way: the character fits through going out, nothing is between there and the landing, and (unless sills are on) there's no railing or sill at the edge,
-* walking down is at least *Minimum shortcut* longer than the drop, or there's no walking route at all,
+* nothing in the zone geometry is in the way: the character's body (its width and height, from the mesh's agent settings) gets out over the edge with no railing or sill above a normal step, and nothing is between there and the landing. With sills on, a spot that's blocked low down is tried again over the top of a sill up to *Highest sill* tall,
+* walking down is at least *Minimum shortcut* longer than the drop, or the walking route is very long or doesn't exist,
 * no other link (existing or proposed) starts and ends within *Minimum separation*.
 
 | Setting | Default | Meaning |
@@ -56,7 +56,7 @@ How it finds them: it walks every open edge of the navmesh (an edge with no walk
 | Minimum separation | 15 | Space between links |
 | Drop over low walls / window sills | off | Also drop over a sill or low wall up to *Highest sill* tall, landing up to *Sill depth* further out |
 
-Generated links are named `auto drop <height>`. **Remove generated links** deletes all of them (hand-placed links are kept), so you can re-run with different settings. Running it again skips spots that already have a link.
+Generated links are named `auto drop <height>`. **Remove generated links** deletes all links with exactly that kind of name (hand-placed links are kept; rename a generated link to keep it), so you can re-run with different settings. Running it again skips spots that already have a link. A link that can't be added (its ends more than one tile apart, or no tile there) stays unselected in the list, with a message.
 
 !!! warning "Review before saving"
     The generator only sees geometry and navmesh. It can't know about invisible walls, water, lava or anything else that makes a landing a bad idea. Delete those links (select one in the list at the top and click *Delete*).
