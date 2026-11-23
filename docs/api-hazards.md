@@ -23,7 +23,15 @@ The hazard methods were added after the original interface. Calling one on an MQ
 bool hazardsSupported = nav::NavSupportsAPIVersion(2);
 ```
 
-`NavSupportsAPIVersion` calls the `GetNavAPIVersion` export. Re-check if MQ2Nav is reloaded (the interface pointer changes).
+`NavSupportsAPIVersion` calls the `GetNavAPIVersion` export. The interface pointer dies with MQ2Nav, so clear it when MQ2Nav unloads and re-check after it loads again:
+
+```cpp
+PLUGIN_API void OnUnloadPlugin(const char* name)
+{
+    if (ci_equals(name, "MQ2Nav"))
+        navapi = nullptr;
+}
+```
 
 ## Methods
 
@@ -53,7 +61,7 @@ Or register an observer (`RegisterNavObserver`) and handle the events:
 | Event | When |
 |---|---|
 | `NavObserverEvent::HazardMoveStarted` | MQ2Nav started moving out of a hazard. The command state's `tag` is `"hazard"`. |
-| `NavObserverEvent::HazardMoveFinished` | The move ended for any reason: arrived, canceled, failed, or replaced by another command. |
+| `NavObserverEvent::HazardMoveFinished` | The move ended for any reason: arrived, canceled, failed, timed out, or replaced by another command. Exactly one follows each Started (a replan mid-move doesn't send another Started). Sent from MQ2Nav's pulse, so you may issue nav commands in the handler. |
 
 Around these you'll also see the usual `NavCanceled` for an interrupted command, `NavStarted` / `NavDestinationReached` with `tag == "hazard"`, and `NavStarted` again when the interrupted command resumes.
 

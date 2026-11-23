@@ -125,6 +125,9 @@ struct SettingsData
 	float hazard_candidate_random_weight = 0.15f;
 	float hazard_other_hazard_weight = 0.5f;
 
+	// give up on an autonomous move that hasn't arrived after this long (rooted, stuck)
+	int hazard_move_timeout_ms = 15000;
+
 	// don't fight the player: after /nav stop of an autonomous move, or manual movement, wait this long
 	int hazard_stop_suppress_ms = 3000;
 	int hazard_manual_input_suppress_ms = 2000;

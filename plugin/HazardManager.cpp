@@ -1184,7 +1184,7 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "    avoid every spawn whose name contains <name>. hard = never enter, soft = keep this far if possible.");
 	WriteChatf(PLUGIN_MSG "    inside=flee (default) lets paths leave the hazard when you're caught in it; inside=hold refuses to move.");
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid remove <id|\"name\">\ax, \ag/nav avoid list\ax, \ag/nav avoid clear\ax, \ag/nav avoid enable|disable <id>\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command (pauses stick/follow/macro/CWTN while moving, then resumes)");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
 	WriteChatf(PLUGIN_MSG "  Navigation option \aynoavoid\ax ignores hazards for one command.");
 }

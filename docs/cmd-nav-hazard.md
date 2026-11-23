@@ -26,7 +26,7 @@ Hazard autonomy, status and display. See [Hazard avoidance](hazards.md).
 
 | Option | Description |
 |---|---|
-| `on` / `off` | Autonomy for this zone (saved): move out of hazards on your own, without a navigation command. Pauses stick, follow, a running macro and the CWTN class plugin while moving, then resumes them and any interrupted `/nav` command. |
+| `on` / `off` | Autonomy for this zone (saved): move out of hazards on your own, without a navigation command. Turns stick/moveto/follow off and pauses a running macro and the CWTN class plugin while moving; the macro, the CWTN plugin and any interrupted `/nav` command are resumed afterwards. |
 | `status` | (default) Whether pathing uses hazards, rule and tracked-spawn counts, the current snapshot, the autonomy state, and whether you're inside a hazard. |
 | `rescan` | Look for matching spawns now instead of waiting for the next rescan. |
 | `pathing on|off` | Apply hazards to path calculations at all (saved setting `HazardsEnabled`). |

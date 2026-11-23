@@ -112,12 +112,14 @@ With autonomy on (`/nav hazard on`, saved per zone), MQ2Nav reacts to hazards ev
 4. While it moves you, anything else that steers you is paused (below), then resumed when you arrive.
 5. If you were navigating somewhere, that command is re-issued from where you are. If its target despawned in the meantime, it isn't.
 
-If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If no safe spot exists, it logs a warning and holds position.
+If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If no safe spot exists, it logs a warning, holds position and tries again a little later. A move that hasn't arrived after 15 seconds (rooted, stuck) is abandoned. A command interrupted more than 30 seconds ago isn't resumed.
+
+With *Also move when only inside the soft radius* on, the escape spot is outside the soft radius too.
 
 It never fights you:
 
 * `/nav stop` during an autonomous move cancels it, forgets the interrupted command, and backs off for 3 seconds.
-* Pressing a movement key backs off for 2 seconds.
+* Pressing a movement key backs off for 2 seconds. If that pauses the move (MQ2Nav's auto-pause setting), the move counts as canceled.
 * A new `/nav` command from you or another plugin always wins.
 
 ### What gets paused while moving
@@ -126,10 +128,13 @@ It never fights you:
 |---|---|---|
 | Extra start commands | `/squelch /stick off;/squelch /moveto off;/squelch /afollow off` | Run when the move starts |
 | Pause the running macro | on | `/mqpause on`, then `/mqpause off` (only if a macro is running and wasn't already paused) |
-| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if `MQ2<class>` (e.g. MQ2War) is loaded |
+| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if `MQ2<class>` (e.g. MQ2War) is loaded and `${CWTN.Paused}` isn't already TRUE |
 | Extra end commands | (none) | Run when the move ends |
 
 `{class}` is your three-letter class code in lower case (`war`, `enc`, ...). Commands are `;`-separated. Edit them in the Tools tab or with `/nav ini`.
+
+!!! note "Stick and follow are not turned back on"
+    Nav can't know who you were sticking to or following, so it only turns them off. Plugins like MQ2AFNuke re-stick on their own. For plain follow setups, put the command in *Extra end commands*, e.g. `/afollow spawn Leadername`.
 
 !!! warning "CWTN plugins"
     The default CWTN pause/resume commands are a best guess. Check them against your CWTN plugin's documentation and adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand`.
@@ -183,6 +188,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardCandidateCount` | 12 | Escape points considered |
     | `HazardCandidateRandomWeight` | 0.15 | How much randomness goes into the choice |
     | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |
+    | `HazardMoveTimeoutMs` | 15000 | Give up on a move that hasn't arrived by then |
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
     | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
     | `HazardPauseMacro` | 1 | `/mqpause` a running macro during the move |

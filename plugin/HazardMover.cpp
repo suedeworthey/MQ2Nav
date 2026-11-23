@@ -56,6 +56,14 @@ bool InputString(const char* label, std::string& value)
 	return false;
 }
 
+// CWTN class plugins expose ${CWTN.Paused}. Unknown (no such TLO) counts as not paused.
+bool IsCwtnPaused()
+{
+	char buffer[MAX_STRING] = "${CWTN.Paused}";
+	ParseMacroData(buffer, MAX_STRING);
+	return mq::ci_equals(buffer, "TRUE");
+}
+
 std::string ReplaceClass(std::string text, const std::string& classCode)
 {
 	const std::string token = "{class}";
@@ -167,6 +175,14 @@ int HazardMover::FindHazardToEscape(const HazardSnapshot& snapshot, const glm::v
 
 void HazardMover::OnPulse()
 {
+	// finish a move that ended last pulse (deferred out of the NavigationEnded callback, so observers
+	// receiving HazardMoveFinished may start their own commands)
+	if (m_finishPending)
+	{
+		m_finishPending = false;
+		FinishMove(m_finishReason);
+	}
+
 	if (m_resumePending)
 	{
 		m_resumePending = false;
@@ -190,7 +206,11 @@ void HazardMover::OnPulse()
 	{
 	case State::Idle:
 	{
-		if (!snapshot || now < m_suppressedUntil)
+		// forget an interrupted command that is too old to resume sensibly
+		if (m_resume && now - m_resumeSavedAt > 30s)
+			m_resume.reset();
+
+		if (!snapshot || now < m_suppressedUntil || now < m_noEscapeUntil)
 			return;
 
 		bool breach = false;
@@ -236,7 +256,7 @@ void HazardMover::OnPulse()
 			return;
 
 		m_state = State::Idle;
-		PlanAndStart(*snapshot, index);
+		PlanAndStart(*snapshot, index, breach);
 		return;
 	}
 
@@ -245,6 +265,31 @@ void HazardMover::OnPulse()
 		if (!m_moveActive)
 		{
 			m_state = State::Idle;
+			return;
+		}
+
+		// Our move must still be the active, unpaused command. Paths can also end without a reset
+		// (e.g. the path came back empty), and the player may pause it (autopause): either way, end the
+		// move so plugins waiting on IsHazardMoveActive() aren't blocked.
+		auto active = g_mq2Nav->GetActivePath();
+		bool ours = g_mq2Nav->IsActive() && active && active->GetDestinationInfo() == m_moveDest;
+		if (!ours)
+		{
+			if (!m_finishPending)
+				AbortMove(NavEndReason::Failed);
+			return;
+		}
+
+		if (g_mq2Nav->IsPaused())
+		{
+			AbortMove(NavEndReason::Canceled);
+			return;
+		}
+
+		if (now > m_moveDeadline)
+		{
+			SPDLOG_WARN("Hazard autonomy: didn't reach the escape point in time (rooted or stuck?), giving up");
+			AbortMove(NavEndReason::Failed);
 			return;
 		}
 
@@ -259,7 +304,7 @@ void HazardMover::OnPulse()
 				if (index >= 0)
 				{
 					SPDLOG_DEBUG("Hazard autonomy: escape point is no longer safe, replanning");
-					PlanAndStart(*snapshot, index);
+					PlanAndStart(*snapshot, index, breach);
 				}
 			}
 		}
@@ -270,7 +315,7 @@ void HazardMover::OnPulse()
 
 //----------------------------------------------------------------------------
 
-bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex)
+bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, bool hardBreach)
 {
 	auto& settings = nav::GetSettings();
 	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
@@ -283,9 +328,15 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex)
 	const float heightExtent = settings.hazard_height_extent;
 
 	// Standoff: just outside the hard radius plus a random part of the soft band, so the spot differs
-	// every time (and isn't always the same exact distance).
+	// every time (and isn't always the same exact distance). When soft breaches are evaded too, the spot
+	// has to be outside the soft radius, or we'd just move to another spot that triggers again.
 	const float margin = std::max(2.f, hazard.hardRadius * 0.05f);
-	const float band = std::max(0.f, hazard.softRadius - hazard.hardRadius);
+	const bool beyondSoft = settings.hazard_evade_soft && hazard.softRadius > hazard.hardRadius;
+	const float baseRadius = beyondSoft ? hazard.softRadius : hazard.hardRadius;
+	const float band = beyondSoft
+		? std::max(2.f, (hazard.softRadius - hazard.hardRadius) * 0.3f)
+		: std::max(0.f, hazard.softRadius - hazard.hardRadius);
+	(void)hardBreach;
 	const int count = settings.hazard_candidate_count;
 	const float angleJitter = Random01() * hazard::kTwoPi;
 
@@ -299,7 +350,7 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex)
 	for (int i = 0; i < count; ++i)
 	{
 		float angle = angleJitter + hazard::kTwoPi * i / count;
-		float radius = hazard.hardRadius + margin + band * Random01();
+		float radius = baseRadius + margin + band * Random01();
 		glm::vec2 p2 = hazard.shape.center + hazard::DirectionFromAngle(angle) * radius;
 
 		// project onto the mesh near our own floor
@@ -315,6 +366,8 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex)
 			continue; // different floor
 		if (snapshot.FindContaining(candidateMesh, heightExtent) >= 0)
 			continue; // inside this or another hazard
+		if (beyondSoft && hazard::PointInShape(hazard.shape, glm::vec2{ candidateMesh.x, candidateMesh.z }, hazard.softRadius))
+			continue; // projection pulled it back into the soft band
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
 		float length = g_mq2Nav->GetNavigationPathLength(
@@ -357,7 +410,9 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex)
 			SPDLOG_WARN("Hazard autonomy: no safe spot found to get out of '{}', holding position", hazard.name);
 			m_lastFailedSpawnId = hazard.spawnId;
 		}
-		m_lastMoveStart = clock::now(); // throttle retries
+
+		// the search is expensive: don't repeat it every reaction delay, even for a hard breach
+		m_noEscapeUntil = clock::now() + std::chrono::milliseconds(std::max(1000, settings.hazard_retarget_min_ms));
 		return false;
 	}
 
@@ -377,7 +432,13 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 			m_resume = info;
 			m_resumePaused = g_mq2Nav->IsPaused();
 			m_resumeSpawnId = info->pSpawn ? info->pSpawn->SpawnID : 0;
+			m_resumeSavedAt = clock::now();
 		}
+	}
+	else if (!m_moveActive)
+	{
+		// nothing running: don't later resume a command from some earlier, failed move
+		m_resume.reset();
 	}
 
 	auto dest = g_mq2Nav->ParseDestination(
@@ -412,13 +473,16 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 	}
 
 	m_state = State::Moving;
+	m_moveDeadline = clock::now() + std::chrono::milliseconds(nav::GetSettings().hazard_move_timeout_ms);
+
+	// a replan continues the same hazard move: Started/Finished stay balanced
 	if (!m_moveActive)
 	{
 		m_moveActive = true;
 		RunStartCommands();
 		SPDLOG_INFO("Hazard: moving out of '{}'", hazardName);
+		g_mq2Nav->DispatchNavEvent(nav::NavObserverEvent::HazardMoveStarted);
 	}
-	g_mq2Nav->DispatchNavEvent(nav::NavObserverEvent::HazardMoveStarted);
 	return true;
 }
 
@@ -427,12 +491,32 @@ void HazardMover::OnNavigationEnded(const std::shared_ptr<DestinationInfo>& info
 	if (!m_moveDest || info != m_moveDest)
 		return;
 
+	// handled on the next pulse; we're inside the plugin's reset here
+	m_moveDest.reset();
+	m_finishPending = true;
+	m_finishReason = reason;
+}
+
+void HazardMover::AbortMove(NavEndReason reason)
+{
+	// clear our destination first so the NavigationEnded from the stop isn't treated as ours
+	m_moveDest.reset();
+
+	if (g_mq2Nav->IsActive())
+	{
+		auto active = g_mq2Nav->GetActivePath();
+		auto info = active ? active->GetDestinationInfo() : nullptr;
+		if (info && info->tag == kHazardTag)
+			g_mq2Nav->Command_Navigate("stop");
+	}
+
 	FinishMove(reason);
 }
 
 void HazardMover::FinishMove(NavEndReason reason)
 {
 	m_moveDest.reset();
+	m_finishPending = false;
 	m_state = State::Idle;
 	m_lastMoveStart = clock::now();
 
@@ -528,7 +612,8 @@ void HazardMover::RunStartCommands()
 		std::string classCode = code ? code : "";
 		std::transform(classCode.begin(), classCode.end(), classCode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-		if (!classCode.empty() && IsPluginLoaded("MQ2" + classCode))
+		// leave it alone if the player already paused it (we'd un-pause it afterwards otherwise)
+		if (!classCode.empty() && IsPluginLoaded("MQ2" + classCode) && !IsCwtnPaused())
 		{
 			m_cwtnClass = classCode;
 			RunCommandList(ReplaceClass(settings.hazard_cwtn_pause_command, classCode));

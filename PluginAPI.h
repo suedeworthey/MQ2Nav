@@ -110,8 +110,9 @@ enum class NavObserverEvent
 
 	// Hazard autonomy (/nav hazard on). Nav is moving the character out of a hazard on its own; the
 	// command state's tag is "hazard". Plugins that steer the character (stick, follow, pulling,
-	// casting with a cast bar) should hold off until HazardMoveFinished. Finished is sent in every
-	// case: reached, canceled, failed or replaced by another command.
+	// casting with a cast bar) should hold off until HazardMoveFinished. Exactly one Finished follows
+	// each Started, in every case (reached, canceled, failed, timed out, replaced by another command).
+	// Finished is sent from MQ2Nav's pulse, so handlers may issue nav commands.
 	HazardMoveStarted,
 	HazardMoveFinished,
 };

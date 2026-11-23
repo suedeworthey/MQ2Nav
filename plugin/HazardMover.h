@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "plugin/MQ2Navigation.h"   // NavEndReason
+
 #include <mq/base/Signal.h>
 #include <glm/glm.hpp>
 
@@ -19,8 +21,6 @@
 
 class HazardManager;
 struct HazardSnapshot;
-struct DestinationInfo;
-enum class NavEndReason;
 
 class HazardMover
 {
@@ -60,7 +60,8 @@ private:
 	// index of the hazard the player should get out of, or -1
 	int FindHazardToEscape(const HazardSnapshot& snapshot, const glm::vec3& meshPos, bool* hardBreach) const;
 
-	bool PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex);
+	bool PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, bool hardBreach);
+	void AbortMove(NavEndReason reason);   // stop our own move and finish it
 	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName);
 	void FinishMove(NavEndReason reason);
 	void TryResume();
@@ -77,7 +78,13 @@ private:
 	clock::time_point m_deadline;          // Pending: when to move
 	clock::time_point m_suppressedUntil;   // don't act before this
 	clock::time_point m_lastMoveStart;     // retarget throttle
+	clock::time_point m_noEscapeUntil;     // after "no safe spot": don't search again before this
+	clock::time_point m_moveDeadline;      // give up on a move that doesn't arrive by then
 	uint32_t m_pendingSpawnId = 0;
+
+	// NavigationEnded is handled on the next pulse (observers may not start commands inside it)
+	bool m_finishPending = false;
+	NavEndReason m_finishReason = NavEndReason::Replaced;
 
 	// the autonomous move in progress
 	std::shared_ptr<DestinationInfo> m_moveDest;
@@ -90,6 +97,7 @@ private:
 	uint32_t m_resumeSpawnId = 0;
 	bool m_resumePaused = false;
 	bool m_resumePending = false;
+	clock::time_point m_resumeSavedAt;     // stale commands aren't resumed
 
 	// what RunStartCommands paused, so RunEndCommands only resumes those
 	bool m_pausedMacro = false;

@@ -137,6 +137,7 @@ void LoadSettings(bool showMessage/* = true*/)
 	settings.hazard_candidate_count = std::clamp(LoadNumberSetting("HazardCandidateCount", defaults.hazard_candidate_count), 4, 64);
 	settings.hazard_candidate_random_weight = std::max(0.f, LoadNumberSetting("HazardCandidateRandomWeight", defaults.hazard_candidate_random_weight));
 	settings.hazard_other_hazard_weight = std::max(0.f, LoadNumberSetting("HazardOtherHazardWeight", defaults.hazard_other_hazard_weight));
+	settings.hazard_move_timeout_ms = std::max(1000, LoadNumberSetting("HazardMoveTimeoutMs", defaults.hazard_move_timeout_ms));
 	settings.hazard_stop_suppress_ms = std::max(0, LoadNumberSetting("HazardStopSuppressMs", defaults.hazard_stop_suppress_ms));
 	settings.hazard_manual_input_suppress_ms = std::max(0, LoadNumberSetting("HazardManualInputSuppressMs", defaults.hazard_manual_input_suppress_ms));
 	settings.hazard_pause_macro = LoadBoolSetting("HazardPauseMacro", defaults.hazard_pause_macro);
@@ -228,6 +229,7 @@ void SaveSettings(bool showMessage/* = true*/)
 	SaveNumberSetting("HazardCandidateCount", g_settings.hazard_candidate_count);
 	SaveNumberSetting("HazardCandidateRandomWeight", g_settings.hazard_candidate_random_weight);
 	SaveNumberSetting("HazardOtherHazardWeight", g_settings.hazard_other_hazard_weight);
+	SaveNumberSetting("HazardMoveTimeoutMs", g_settings.hazard_move_timeout_ms);
 	SaveNumberSetting("HazardStopSuppressMs", g_settings.hazard_stop_suppress_ms);
 	SaveNumberSetting("HazardManualInputSuppressMs", g_settings.hazard_manual_input_suppress_ms);
 	SaveBoolSetting("HazardPauseMacro", g_settings.hazard_pause_macro);
