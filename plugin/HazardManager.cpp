@@ -584,8 +584,12 @@ void HazardManager::ResolveRadii(Instance& inst, const HazardRule& rule, PlayerC
 		hard = resolve(rule.hard, settings.hazard_seek_default_radius);
 		soft = resolve(rule.soft, 0.f);
 
-		// an avoid rule flipped to seek by a trigger has an avoid-style soft (outside hard): no inner limit then
-		soft = soft >= hard ? 0.f : std::min(soft, hard * 0.9f);
+		// an avoid rule flipped to seek by a trigger has an avoid-style soft (a standoff outside hard):
+		// that's not an inner limit. Real seek rules keep the old clamp.
+		if (rule.ConfiguredMode() == HazardMode::Avoid)
+			soft = 0.f;
+		else
+			soft = std::clamp(soft, 0.f, hard * 0.9f);
 	}
 	else
 	{
@@ -1135,7 +1139,7 @@ int HazardManager::RemoveRulesByPattern(std::string_view pattern, const HazardMo
 	std::vector<int> ids;
 	for (const HazardRule& rule : m_rules)
 	{
-		if (mq::ci_equals(rule.pattern, pattern) && (!mode || rule.mode == *mode))
+		if (mq::ci_equals(rule.pattern, pattern) && (!mode || rule.ConfiguredMode() == *mode))
 			ids.push_back(rule.id);
 	}
 	for (int id : ids)
@@ -1150,7 +1154,7 @@ void HazardManager::ClearRules(bool transientOnly, const HazardMode* mode)
 		std::vector<int> ids;
 		for (const HazardRule& rule : m_rules)
 		{
-			if ((!transientOnly || rule.transient) && (!mode || rule.mode == *mode))
+			if ((!transientOnly || rule.transient) && (!mode || rule.ConfiguredMode() == *mode))
 				ids.push_back(rule.id);
 		}
 		for (int id : ids)
@@ -1180,7 +1184,7 @@ bool HazardManager::SetRuleEnabled(int id, bool enabled)
 			rule.savedEnabled.reset();
 			for (RuleRevert& revert : m_reverts)
 			{
-				if (revert.ruleId == id)
+				if (revert.ruleId == id && revert.enabled)
 					revert.enabled = enabled;
 			}
 
@@ -1265,14 +1269,70 @@ bool ParseTriggerAction(std::string_view text, HazardTriggerAction& out)
 	return false;
 }
 
-// Case-insensitive match with MQ-style #*# wildcards ("#*#feel the pull#*#"). Without any #*#, the
-// text only has to appear somewhere in the line.
-bool TriggerTextMatches(std::string_view pattern, std::string_view line)
+bool ParseModeName(std::string_view text, HazardMode& out)
+{
+	if (mq::ci_equals(text, "avoid")) { out = HazardMode::Avoid; return true; }
+	if (mq::ci_equals(text, "seek")) { out = HazardMode::Seek; return true; }
+	return false;
+}
+
+// Is this a line a player said (say/shout/tell/group/raid/guild/ooc/auction/channel/emote)? Those
+// mustn't fire triggers by default, or anyone could walk the character into a hazard by typing the text.
+bool IsPlayerChatLine(std::string_view line)
+{
+	if (mq::ci_starts_with(line, "You "))
+		return true;
+
+	size_t space = line.find(' ');
+	if (space == std::string_view::npos || space == 0)
+		return false;
+
+	// player names are one word; NPC names usually aren't, and an NPC found by its first word is allowed
+	std::string speaker{ line.substr(0, space) };
+	if (speaker.back() == ',')
+		speaker.pop_back();
+	if (PlayerClient* pSpawn = GetSpawnByName(speaker.c_str()))
+		return pSpawn->Type == SPAWN_PLAYER;
+
+	// speaker isn't in the zone: only cross-zone player channels are a problem
+	std::string_view rest = line.substr(space);
+	static constexpr std::string_view playerChannels[] = {
+		" tells you,", " tells the group,", " tells the raid,", " tells the guild,", " tells the fellowship,",
+		" says out of character,", " auctions,",
+	};
+	for (std::string_view channel : playerChannels)
+	{
+		if (mq::ci_starts_with(rest, channel))
+			return true;
+	}
+
+	// "Name tells General:1, '...'"
+	if (mq::ci_starts_with(rest, " tells "))
+	{
+		size_t colon = rest.find(':');
+		size_t comma = rest.find(',');
+		if (colon != std::string_view::npos && comma != std::string_view::npos && colon < comma)
+			return true;
+	}
+	return false;
+}
+
+} // namespace
+
+// Split the text at #*# once: "#*#feel the pull#*#" -> segments "feel the pull", not anchored.
+void HazardTrigger::Compile()
 {
 	constexpr std::string_view wildcard = "#*#";
+	std::string_view pattern = text;
 
-	if (pattern.find(wildcard) == std::string_view::npos)
-		return mq::ci_find_substr(line, pattern) != -1;
+	segments.clear();
+	hasWildcard = pattern.find(wildcard) != std::string_view::npos;
+	if (!hasWildcard)
+	{
+		segments.emplace_back(pattern);
+		anchoredStart = anchoredEnd = false;
+		return;
+	}
 
 	std::vector<std::string_view> parts;
 	size_t start = 0;
@@ -1280,15 +1340,29 @@ bool TriggerTextMatches(std::string_view pattern, std::string_view line)
 		parts.push_back(pattern.substr(start, pos - start));
 	parts.push_back(pattern.substr(start));
 
-	const bool anchoredStart = !parts.front().empty();
-	const bool anchoredEnd = !parts.back().empty();
+	anchoredStart = !parts.front().empty();
+	anchoredEnd = !parts.back().empty();
+	for (std::string_view part : parts)
+	{
+		if (!part.empty())
+			segments.emplace_back(part);
+	}
+}
+
+// Case-insensitive. Without #*#, the text only has to appear somewhere in the line.
+bool HazardTrigger::Matches(std::string_view line) const
+{
+	if (segments.empty())
+		return false;
+
+	if (!hasWildcard)
+		return mq::ci_find_substr(line, segments.front()) != -1;
 
 	size_t cursor = 0;
-	for (size_t i = 0; i < parts.size(); ++i)
+	const size_t last = segments.size() - 1;
+	for (size_t i = 0; i < segments.size(); ++i)
 	{
-		std::string_view part = parts[i];
-		if (part.empty())
-			continue;
+		std::string_view part = segments[i];
 
 		if (i == 0 && anchoredStart)
 		{
@@ -1298,7 +1372,7 @@ bool TriggerTextMatches(std::string_view pattern, std::string_view line)
 			continue;
 		}
 
-		if (i == parts.size() - 1 && anchoredEnd)
+		if (i == last && anchoredEnd)
 		{
 			return line.size() >= cursor + part.size()
 				&& mq::ci_equals(line.substr(line.size() - part.size()), part);
@@ -1312,7 +1386,10 @@ bool TriggerTextMatches(std::string_view pattern, std::string_view line)
 	return true;
 }
 
-} // namespace
+bool HazardTrigger::Targets(const HazardRule& rule) const
+{
+	return mq::ci_equals(rule.pattern, target) && (!onlyMode || rule.ConfiguredMode() == *onlyMode);
+}
 
 bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std::string& error) const
 {
@@ -1360,6 +1437,20 @@ bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std:
 		return false;
 	}
 
+	// ids are renumbered when rules are removed and the zone reloads: store the rule's name and mode
+	const bool byId = IsNumber(buffer) && FindRule(GetIntFromString(buffer, 0)) != nullptr;
+	if (byId)
+	{
+		const HazardRule* rule = FindRule(GetIntFromString(buffer, 0));
+		if (rule->pattern.find('|') != std::string::npos)
+		{
+			error = "that rule's name can't be used in a trigger";
+			return false;
+		}
+		trigger.target = rule->pattern;
+		trigger.onlyMode = rule->ConfiguredMode();
+	}
+
 	for (int idx = 4;; ++idx)
 	{
 		GetArg(buffer, line, idx);
@@ -1370,11 +1461,26 @@ bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std:
 		if (mq::ci_starts_with(arg, "for="))
 		{
 			trigger.seconds = GetFloatFromString(arg.substr(4), -1.f);
-			if (trigger.seconds <= 0.f)
+			if (trigger.seconds <= 0.f || trigger.seconds > kMaxTriggerSeconds)
 			{
-				error = fmt::format("bad duration '{}'", arg);
+				error = fmt::format("bad duration '{}' (1 to {:g} seconds)", arg, kMaxTriggerSeconds);
 				return false;
 			}
+		}
+		else if (mq::ci_starts_with(arg, "only="))
+		{
+			HazardMode only;
+			if (!ParseModeName(arg.substr(5), only))
+			{
+				error = fmt::format("bad option '{}' (only=avoid|seek)", arg);
+				return false;
+			}
+			if (byId && *trigger.onlyMode != only)
+			{
+				error = "only= doesn't match the mode of that rule";
+				return false;
+			}
+			trigger.onlyMode = only;
 		}
 		else
 		{
@@ -1383,6 +1489,7 @@ bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std:
 		}
 	}
 
+	trigger.Compile();
 	out = trigger;
 	return true;
 }
@@ -1414,26 +1521,39 @@ void HazardManager::ClearTriggers()
 
 std::string HazardManager::DescribeTrigger(const HazardTrigger& trigger) const
 {
-	std::string text = fmt::format("\"{}\" {} ", trigger.text, TriggerActionName(trigger.action));
-	text += IsNumber(trigger.target.c_str()) ? trigger.target : fmt::format("\"{}\"", trigger.target);
+	std::string text = fmt::format("\"{}\" {} \"{}\"", trigger.text, TriggerActionName(trigger.action), trigger.target);
+	if (trigger.onlyMode)
+		text += trigger.onlyMode == HazardMode::Seek ? " only=seek" : " only=avoid";
 	if (trigger.seconds > 0.f)
 		text += fmt::format(" for={:g}", trigger.seconds);
 	return text;
 }
 
-int HazardManager::OnIncomingChat(std::string_view line)
+int HazardManager::OnIncomingChat(std::string_view line, bool isTest)
 {
 	if (m_triggers.empty() || line.empty())
 		return 0;
 
+	bool checkedSpeaker = false;
 	int fired = 0;
 	for (const HazardTrigger& trigger : m_triggers)
 	{
-		if (TriggerTextMatches(trigger.text, line))
+		if (!trigger.Matches(line))
+			continue;
+
+		// only look up the speaker once something matched; most lines match nothing
+		if (!checkedSpeaker)
 		{
-			FireTrigger(trigger);
-			++fired;
+			checkedSpeaker = true;
+			if (!isTest && !nav::GetSettings().hazard_trigger_from_players && IsPlayerChatLine(line))
+			{
+				SPDLOG_DEBUG("Hazard trigger ignored, line is from a player: {}", line);
+				return 0;
+			}
 		}
+
+		FireTrigger(trigger);
+		++fired;
 	}
 	return fired;
 }
@@ -1476,31 +1596,45 @@ void HazardManager::FireTrigger(const HazardTrigger& trigger)
 	case HazardTriggerAction::Disable: enabled = false; break;
 	}
 
-	const bool byId = IsNumber(trigger.target.c_str());
-	const int targetId = byId ? GetIntFromString(trigger.target, 0) : 0;
 	int changed = 0;
 
 	for (HazardRule& rule : m_rules)
 	{
-		if (byId ? rule.id != targetId : !mq::ci_equals(rule.pattern, trigger.target))
+		if (!trigger.Targets(rule))
 			continue;
 
-		// timed: remember the state before the first change, extend the deadline on repeats
+		auto revert = std::find_if(m_reverts.begin(), m_reverts.end(),
+			[&](const RuleRevert& r) { return r.ruleId == rule.id; });
+
 		if (trigger.seconds > 0.f)
 		{
-			auto at = clock::now() + std::chrono::milliseconds(static_cast<int>(trigger.seconds * 1000.f));
-			auto revert = std::find_if(m_reverts.begin(), m_reverts.end(),
-				[&](const RuleRevert& r) { return r.ruleId == rule.id; });
-			if (revert != m_reverts.end())
-				revert->at = at;
+			// timed: remember each value from before its first change; the later deadline wins
+			auto at = clock::now() + std::chrono::milliseconds(static_cast<int64_t>(
+				std::min(trigger.seconds, kMaxTriggerSeconds) * 1000.f));
+			if (revert == m_reverts.end())
+			{
+				m_reverts.push_back({ rule.id, std::nullopt, std::nullopt, at });
+				revert = std::prev(m_reverts.end());
+			}
 			else
-				m_reverts.push_back({ rule.id, rule.mode, rule.enabled, at });
+			{
+				revert->at = std::max(revert->at, at);
+			}
+
+			if (mode && !revert->mode)
+				revert->mode = rule.mode;
+			if (enabled && !revert->enabled)
+				revert->enabled = rule.enabled;
 		}
-		else
+		else if (revert != m_reverts.end())
 		{
-			// a permanent change cancels a pending revert for this rule
-			m_reverts.erase(std::remove_if(m_reverts.begin(), m_reverts.end(),
-				[&](const RuleRevert& r) { return r.ruleId == rule.id; }), m_reverts.end());
+			// a permanent change only cancels the revert of what it changes
+			if (mode)
+				revert->mode.reset();
+			if (enabled)
+				revert->enabled.reset();
+			if (!revert->mode && !revert->enabled)
+				m_reverts.erase(revert);
 		}
 
 		ApplyRuleOverride(rule, mode, enabled);
@@ -1541,7 +1675,7 @@ void HazardManager::ProcessReverts()
 			{
 				ApplyRuleOverride(rule, revert.mode, revert.enabled);
 				SPDLOG_INFO("Hazard trigger timed out: rule {} is back to {}{}", rule.id,
-					revert.mode == HazardMode::Seek ? "seek" : "avoid", revert.enabled ? "" : " (disabled)");
+					rule.mode == HazardMode::Seek ? "seek" : "avoid", rule.enabled ? "" : " (disabled)");
 				break;
 			}
 		}
@@ -1567,24 +1701,35 @@ void HazardManager::PrintTriggers() const
 
 std::string HazardManager::SerializeTrigger(const HazardTrigger& trigger) const
 {
-	return fmt::format("{}|{}|{:g}|{}", TriggerActionName(trigger.action), trigger.target, trigger.seconds, trigger.text);
+	const char* only = !trigger.onlyMode ? "any" : trigger.onlyMode == HazardMode::Seek ? "seek" : "avoid";
+	return fmt::format("{}|{}|{:g}|{}|{}", TriggerActionName(trigger.action), trigger.target, trigger.seconds,
+		only, trigger.text);
 }
 
+// action|target|seconds|only|text
 bool HazardManager::DeserializeTrigger(std::string_view data, HazardTrigger& out) const
 {
 	std::vector<std::string_view> parts = mq::split_view(data, '|');
-	if (parts.size() < 4)
+	if (parts.size() != 5)
 		return false;
 
 	HazardTrigger trigger;
 	if (!ParseTriggerAction(parts[0], trigger.action))
 		return false;
 	trigger.target = std::string(parts[1]);
-	trigger.seconds = std::max(0.f, GetFloatFromString(parts[2], 0.f));
-	trigger.text = std::string(parts[3]);
+	trigger.seconds = std::clamp(GetFloatFromString(parts[2], 0.f), 0.f, kMaxTriggerSeconds);
+
+	HazardMode only;
+	if (ParseModeName(parts[3], only))
+		trigger.onlyMode = only;
+	else if (!mq::ci_equals(parts[3], "any"))
+		return false;
+
+	trigger.text = std::string(parts[4]);
 	if (trigger.target.empty() || trigger.text.empty())
 		return false;
 
+	trigger.Compile();
 	out = trigger;
 	return true;
 }
@@ -1757,7 +1902,8 @@ void HazardManager::PrintRules(HazardMode mode) const
 	const bool seek = mode == HazardMode::Seek;
 	const char* kind = seek ? "seek" : "avoid";
 
-	bool any = std::any_of(m_rules.begin(), m_rules.end(), [mode](const HazardRule& r) { return r.mode == mode; });
+	// listed under the mode the user configured, even while a trigger has switched it
+	bool any = std::any_of(m_rules.begin(), m_rules.end(), [mode](const HazardRule& r) { return r.ConfiguredMode() == mode; });
 	if (!any)
 	{
 		WriteChatf(PLUGIN_MSG "No %s rules for \ag%s\ax.", kind, GetShortZone(m_zoneId));
@@ -1768,11 +1914,16 @@ void HazardManager::PrintRules(HazardMode mode) const
 	WriteChatf(PLUGIN_MSG "%s rules for \ag%s\ax:", seek ? "Seek" : "Avoid", GetShortZone(m_zoneId));
 	for (const HazardRule& rule : m_rules)
 	{
-		if (rule.mode != mode)
+		if (rule.ConfiguredMode() != mode)
 			continue;
 
-		WriteChatf(PLUGIN_MSG "  \at%d\ax: %s%s%s", rule.id, DescribeRule(rule).c_str(),
-			rule.enabled ? "" : " \ar[disabled]\ax", rule.transient ? " \a-w[api]\ax" : "");
+		const bool seekNow = rule.mode == HazardMode::Seek;
+		std::string overridden;
+		if (rule.savedMode || rule.savedEnabled)
+			overridden = fmt::format(" \ao[trigger: {}{}]\ax", seekNow ? "seek" : "avoid", rule.enabled ? "" : ", off");
+
+		WriteChatf(PLUGIN_MSG "  \at%d\ax: %s%s%s%s", rule.id, DescribeRule(rule).c_str(),
+			rule.enabled ? "" : " \ar[disabled]\ax", rule.transient ? " \a-w[api]\ax" : "", overridden.c_str());
 
 		for (const Instance& inst : m_instances)
 		{
@@ -1780,12 +1931,12 @@ void HazardManager::PrintRules(HazardMode mode) const
 				continue;
 
 			float dist = glm::distance(glm::vec2(me.x, me.y), glm::vec2(inst.eqPos.x, inst.eqPos.y));
-			const char* state = seek
+			const char* state = seekNow
 				? (dist <= inst.hardRadius && dist >= inst.softRadius ? " \ag[IN ZONE]\ax" : "")
 				: (dist <= inst.hardRadius ? " \ar[INSIDE]\ax" : "");
 			WriteChatf(PLUGIN_MSG "      \ay%s\ax (%s%u) dist \ag%.1f\ax %s %.1f soft %.1f%s%s",
 				inst.name.c_str(), inst.ground ? "ground " : "", inst.spawnId, dist,
-				seek ? "radius" : "hard", inst.hardRadius, inst.softRadius, state,
+				seekNow ? "radius" : "hard", inst.hardRadius, inst.softRadius, state,
 				inst.renamed ? " \ao[renamed]\ax" : "");
 		}
 	}
@@ -1818,7 +1969,7 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard)");
+	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard). Lines from players are ignored (HazardTriggerFromPlayers).");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger list\ax, \ag/nav trigger remove <id>\ax, \ag/nav trigger clear\ax, \ag/nav trigger test \"<line>\"\ax");
 	WriteChatf(PLUGIN_MSG "  Navigation option \aynoavoid\ax ignores hazards for one command.");
 }
@@ -1872,7 +2023,7 @@ bool HazardManager::HandleCommand(const char* line)
 			{
 				int id = GetIntFromString(arg, 0);
 				const HazardRule* rule = FindRule(id);
-				if (!rule || rule->mode != mode)
+				if (!rule || rule->ConfiguredMode() != mode)
 					SPDLOG_ERROR("No {} rule with id {}", cmd, arg);
 				else if (RemoveRule(id))
 					SPDLOG_INFO("Removed {} rule {}", cmd, arg);
@@ -1891,7 +2042,7 @@ bool HazardManager::HandleCommand(const char* line)
 			bool enable = !_stricmp(sub, "enable");
 			int id = GetIntFromString(arg, 0);
 			const HazardRule* rule = FindRule(id);
-			if (!rule || rule->mode != mode)
+			if (!rule || rule->ConfiguredMode() != mode)
 				SPDLOG_ERROR("No {} rule with id {}", cmd, arg);
 			else
 				SetRuleEnabled(id, enable);
@@ -1932,15 +2083,16 @@ bool HazardManager::HandleCommand(const char* line)
 			int id = AddTrigger(trigger);
 			SPDLOG_INFO("Added hazard trigger {}: {}", id, DescribeTrigger(trigger));
 
-			const bool byId = IsNumber(trigger.target.c_str());
-			const int targetId = byId ? GetIntFromString(trigger.target, 0) : 0;
-			bool found = std::any_of(m_rules.begin(), m_rules.end(), [&](const HazardRule& r) {
-				return byId ? r.id == targetId : mq::ci_equals(r.pattern, trigger.target);
-			});
-			if (!found)
+			bool avoids = false, seeks = false;
+			for (const HazardRule& rule : m_rules)
+			{
+				if (trigger.Targets(rule))
+					(rule.ConfiguredMode() == HazardMode::Seek ? seeks : avoids) = true;
+			}
+			if (!avoids && !seeks)
 				SPDLOG_WARN("No rule matches \"{}\" yet; the trigger does nothing until one does", trigger.target);
-			if (byId)
-				SPDLOG_INFO("Rule ids can change when rules are removed; a \"name\" target is safer");
+			else if (avoids && seeks)
+				SPDLOG_WARN("Both an avoid and a seek rule are named \"{}\"; the trigger changes both. Add only=avoid or only=seek to pick one.", trigger.target);
 			return true;
 		}
 
@@ -1969,7 +2121,7 @@ bool HazardManager::HandleCommand(const char* line)
 				SPDLOG_ERROR("Usage: /nav trigger test \"<chat line>\"");
 				return true;
 			}
-			int fired = OnIncomingChat(arg);
+			int fired = OnIncomingChat(arg, true);
 			SPDLOG_INFO("Trigger test: {} trigger(s) fired", fired);
 			return true;
 		}
@@ -2129,6 +2281,10 @@ void HazardManager::DebugUI()
 
 	if (ImGui::TreeNode("Triggers"))
 	{
+		changed |= ImGui::Checkbox("Also react to lines from players", &settings.hazard_trigger_from_players);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Off: says, tells, shouts and emotes by players never fire triggers, so nobody can walk you into a hazard by typing the text.");
+
 		int removeTrigger = 0;
 		if (m_triggers.empty())
 			ImGui::TextDisabled("No triggers. /nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule>");

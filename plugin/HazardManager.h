@@ -64,18 +64,34 @@ struct HazardRule
 	std::optional<bool> savedEnabled;
 
 	bool IsFullCircle() const { return arcWidthDeg >= 359.9f; }
+
+	// the mode the user configured, ignoring a trigger's temporary change
+	HazardMode ConfiguredMode() const { return savedMode.value_or(mode); }
 };
 
 // What a trigger does to its rule(s) when its chat text is seen.
 enum class HazardTriggerAction : uint8_t { Seek, Avoid, Enable, Disable };
+
+constexpr float kMaxTriggerSeconds = 86400.f;
 
 struct HazardTrigger
 {
 	int id = 0;
 	std::string text;                    // chat text; #*# is a wildcard, otherwise "contains"
 	HazardTriggerAction action = HazardTriggerAction::Avoid;
-	std::string target;                  // rule id, or rule name (exact, case-insensitive)
+	std::string target;                  // rule name (exact, case-insensitive)
+	std::optional<HazardMode> onlyMode;  // only rules configured with this mode (only=avoid|seek)
 	float seconds = 0.f;                 // > 0: undo after this long
+
+	// text split at #*#, done once (Compile) instead of for every chat line
+	std::vector<std::string> segments;
+	bool anchoredStart = false;
+	bool anchoredEnd = false;
+	bool hasWildcard = false;
+
+	void Compile();
+	bool Matches(std::string_view line) const;
+	bool Targets(const HazardRule& rule) const;
 };
 
 // One hazard in a published snapshot. Seek entries never affect pathing; only the mover uses them.
@@ -162,15 +178,17 @@ public:
 	//------------------------------------------------------------------------
 	// triggers: chat text that changes rules (persisted per zone)
 
-	// parse "\"<text>\" seek|avoid|enable|disable <rule id|\"name\"> [for=<seconds>]"
+	// parse "\"<text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]"
+	// (a rule id is turned into that rule's name and mode, since ids change when rules are removed)
 	bool ParseTrigger(std::string_view args, HazardTrigger& out, std::string& error) const;
 	int AddTrigger(HazardTrigger trigger);
 	bool RemoveTrigger(int id);
 	void ClearTriggers();
 	std::string DescribeTrigger(const HazardTrigger& trigger) const;
 
-	// a chat line arrived (also used by /nav trigger test); returns how many triggers fired
-	int OnIncomingChat(std::string_view line);
+	// a chat line arrived (also used by /nav trigger test); returns how many triggers fired.
+	// Lines spoken by players are ignored unless HazardTriggerFromPlayers is set or this is a test.
+	int OnIncomingChat(std::string_view line, bool isTest = false);
 
 	//------------------------------------------------------------------------
 	// pathing
@@ -276,11 +294,12 @@ private:
 	int m_nextTriggerId = 1;
 
 	// trigger changes with for=N: what to put back, and when
+	// only the parts a timed trigger changed are put back
 	struct RuleRevert
 	{
 		int ruleId;
-		HazardMode mode;
-		bool enabled;
+		std::optional<HazardMode> mode;
+		std::optional<bool> enabled;
 		std::chrono::steady_clock::time_point at;
 	};
 	std::vector<RuleRevert> m_reverts;

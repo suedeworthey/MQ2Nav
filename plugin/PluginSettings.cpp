@@ -137,6 +137,7 @@ void LoadSettings(bool showMessage/* = true*/)
 	settings.hazard_reaction_max_ms = std::max(settings.hazard_reaction_min_ms, LoadNumberSetting("HazardReactionMaxMs", defaults.hazard_reaction_max_ms));
 	settings.hazard_retarget_min_ms = std::max(0, LoadNumberSetting("HazardRetargetMinMs", defaults.hazard_retarget_min_ms));
 	settings.hazard_evade_soft = LoadBoolSetting("HazardEvadeSoft", defaults.hazard_evade_soft);
+	settings.hazard_trigger_from_players = LoadBoolSetting("HazardTriggerFromPlayers", defaults.hazard_trigger_from_players);
 	settings.hazard_candidate_count = std::clamp(LoadNumberSetting("HazardCandidateCount", defaults.hazard_candidate_count), 4, 64);
 	settings.hazard_candidate_random_weight = std::max(0.f, LoadNumberSetting("HazardCandidateRandomWeight", defaults.hazard_candidate_random_weight));
 	settings.hazard_other_hazard_weight = std::max(0.f, LoadNumberSetting("HazardOtherHazardWeight", defaults.hazard_other_hazard_weight));
@@ -232,6 +233,7 @@ void SaveSettings(bool showMessage/* = true*/)
 	SaveNumberSetting("HazardReactionMaxMs", g_settings.hazard_reaction_max_ms);
 	SaveNumberSetting("HazardRetargetMinMs", g_settings.hazard_retarget_min_ms);
 	SaveBoolSetting("HazardEvadeSoft", g_settings.hazard_evade_soft);
+	SaveBoolSetting("HazardTriggerFromPlayers", g_settings.hazard_trigger_from_players);
 	SaveNumberSetting("HazardCandidateCount", g_settings.hazard_candidate_count);
 	SaveNumberSetting("HazardCandidateRandomWeight", g_settings.hazard_candidate_random_weight);
 	SaveNumberSetting("HazardOtherHazardWeight", g_settings.hazard_other_hazard_weight);

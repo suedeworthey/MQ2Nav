@@ -9,7 +9,7 @@ tags:
 
 <!--cmd-syntax-start-->
 ```eqcommand
-/nav trigger add "<chat text>" seek|avoid|enable|disable <id|"name"> [for=<seconds>]
+/nav trigger add "<chat text>" seek|avoid|enable|disable <id|"name"> [only=avoid|seek] [for=<seconds>]
 /nav trigger remove <id>
 /nav trigger list
 /nav trigger clear
@@ -30,14 +30,15 @@ Manages chat triggers for the current zone: when a chat line matching the text s
 | `add "<chat text>"` | Text to look for, case-insensitive. `#*#` matches anything; without it, the text may appear anywhere in the line. Can't contain `\|`. |
 | `seek`, `avoid` | Switch the rule to that mode and enable it. |
 | `enable`, `disable` | Turn the rule on or off without changing its mode. |
-| `<id\|"name">` | The rule to change: its id from `/nav avoid list` / `/nav seek list`, or its name in quotes (every rule with exactly that name). |
-| `for=<seconds>` | Undo the change after this long. A repeat restarts the timer. |
+| `<id\|"name">` | The rule to change: its name in quotes (every rule with exactly that name), or its id from `/nav avoid list` / `/nav seek list` (saved as that rule's name and mode). |
+| `only=avoid\|seek` | With a name: only rules configured with that mode, when you have both for one spawn. |
+| `for=<seconds>` | Undo the change after this long (up to 86400). A repeat restarts the timer. |
 | `remove <id>` | Delete a trigger (ids from `/nav trigger list`). |
 | `list` | Show this zone's triggers. |
 | `clear` | Delete all triggers for this zone. |
-| `test "<chat line>"` | Run a line through the triggers as if it came from chat. |
+| `test "<chat line>"` | Run a line through the triggers as if an NPC said it. |
 
-Changes made by a trigger aren't saved; the rule loads with its configured mode next time.
+Changes made by a trigger aren't saved; the rule loads with its configured mode next time. Lines spoken by players don't fire triggers unless `HazardTriggerFromPlayers` is on.
 
 ## Examples
 

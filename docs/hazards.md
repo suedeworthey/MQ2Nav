@@ -191,12 +191,14 @@ Here the circle is normally avoided. When the first emote shows up it becomes a 
 | `disable` | Turned off: not tracked, doesn't affect paths |
 
 * **Matching** is case-insensitive. Without wildcards, the text only has to appear somewhere in the line. `#*#` matches anything: `"Vulak shouts#*#"` must start the line, `"#*#run!"` must end it, `"#*#the circle#*#erupts#*#"` needs both parts in that order.
-* **Target:** a rule's name in quotes (all rules with exactly that name, any mode) or its id. Prefer the name: ids are renumbered when rules are removed and the zone is reloaded.
-* **`for=<seconds>`:** undo the change after that long. Firing again while it's active restarts the timer. Without `for=`, the change lasts until another trigger changes it back or you zone.
-* A trigger's change is **not saved**: the rule keeps its configured mode and enabled state in the INI, so it starts out that way the next time you zone in. Enabling or disabling the rule yourself makes your choice the configured state.
+* **Target:** a rule's name in quotes: every rule with exactly that name. If you keep both an avoid and a seek rule for the same spawn, add `only=avoid` or `only=seek` to pick one. You can also give a rule id; it's saved as that rule's name and mode, since ids change when rules are removed.
+* **`for=<seconds>`:** undo the change after that long (at most a day). Firing again while it's active restarts the timer; when two timed triggers overlap, the later end time counts. Without `for=`, the change lasts until another trigger changes it back or you zone.
+* A trigger's change is **not saved**: the rule keeps its configured mode and enabled state in the INI, so it starts out that way the next time you zone in. `/nav avoid list` lists it under its configured mode and shows the trigger's change. Enabling or disabling the rule yourself makes your choice the configured state.
+* An avoid rule switched to seek uses its hard radius as the seek radius, with no inner limit.
+* **Lines from players are ignored** (says, tells, shouts, group/raid/guild chat, emotes by a player), so nobody can fire your triggers by typing the text. Turn on `HazardTriggerFromPlayers` (or *Also react to lines from players* in the panel) if an encounter needs it.
 * The change applies within one pulse: paths recalculate and autonomy reacts (after its usual reaction time).
 
-Triggers only see real chat (emotes, shouts, says, tells, system messages), not `/echo` output. To test in a safe zone, use `/say` with the trigger text, or `/nav trigger test "<line>"`, which runs a line through the triggers as if it had come from chat.
+Triggers only see real chat, not `/echo` output. To test in a safe zone, use `/nav trigger test "<line>"`, which runs a line through the triggers as if an NPC had said it. (`/say` works too, but only with `HazardTriggerFromPlayers` on.)
 
 Triggers are saved per zone with the rules (see [Saved rules](#saved-rules)). Manage them with [/nav trigger](cmd-nav-trigger.md) or under **Triggers** in the Hazards panel.
 
@@ -247,6 +249,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |
     | `HazardAnchorWeight` | 1000 | How strongly spots near an anchor (heal target) are preferred |
     | `HazardSeekGraceMs` | 500 | How long you may be outside a seek zone before nav moves you back |
+    | `HazardTriggerFromPlayers` | 0 | Let lines spoken by players fire [triggers](#triggers) |
     | `HazardMoveTimeoutMs` | 15000 | Give up on a move that hasn't arrived by then |
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
     | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
@@ -273,10 +276,10 @@ Rules, triggers and the autonomy switch are stored per zone in `MQ2Nav.ini`:
 Autonomy=1
 Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1
 Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1
-Trigger1=seek|Ritual Circle|20|#*#draws power from the circle#*#
+Trigger1=seek|Ritual Circle|20|any|#*#draws power from the circle#*#
 ```
 
-Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled. Trigger fields: action, target rule, seconds (0 = permanent), chat text. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
+Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled. Trigger fields: action, target rule name, seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
 
 ## Limits and troubleshooting
 

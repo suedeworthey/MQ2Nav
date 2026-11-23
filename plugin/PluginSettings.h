@@ -126,6 +126,9 @@ struct SettingsData
 	// also move when only inside the soft radius (preferred standoff)
 	bool hazard_evade_soft = false;
 
+	// triggers: also react to lines spoken by players (says, tells, emotes). Off: anyone could fire them.
+	bool hazard_trigger_from_players = false;
+
 	// candidate escape points sampled around the hazard, and how they're scored:
 	// path length, minus a bonus for distance from other hazards, plus a random term (varies the spot)
 	int hazard_candidate_count = 12;
