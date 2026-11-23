@@ -56,7 +56,24 @@ bool InputString(const char* label, std::string& value)
 	return false;
 }
 
-// CWTN class plugins expose ${CWTN.Paused}. Unknown (no such TLO) counts as not paused.
+// CWTN class plugin names (RedGuides resource list); their commands use the class code (/brd, /clr, /enc).
+const char* CwtnPluginName(const std::string& classCode)
+{
+	static const std::pair<const char*, const char*> plugins[] = {
+		{ "brd", "MQ2Bard" }, { "ber", "MQ2BerZerker" }, { "bst", "MQ2Bst" }, { "clr", "MQ2Cleric" },
+		{ "dru", "MQ2Druid" }, { "enc", "MQ2Enchanter" }, { "shd", "MQ2Eskay" }, { "mag", "MQ2Mage" },
+		{ "mnk", "MQ2Monk" }, { "nec", "MQ2Necro" }, { "pal", "MQ2Paladin" }, { "rng", "MQ2Ranger" },
+		{ "rog", "MQ2Rogue" }, { "shm", "MQ2Shaman" }, { "war", "MQ2War" }, { "wiz", "MQ2Wizard" },
+	};
+	for (const auto& [code, name] : plugins)
+	{
+		if (classCode == code)
+			return name;
+	}
+	return nullptr;
+}
+
+// ${CWTN.Paused} is assumed, not documented: unknown (no such TLO) counts as not paused.
 bool IsCwtnPaused()
 {
 	char buffer[MAX_STRING] = "${CWTN.Paused}";
@@ -923,7 +940,8 @@ void HazardMover::RunStartCommands()
 		std::transform(classCode.begin(), classCode.end(), classCode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
 		// leave it alone if the player already paused it (we'd un-pause it afterwards otherwise)
-		if (!classCode.empty() && IsPluginLoaded("MQ2" + classCode) && !IsCwtnPaused())
+		const char* pluginName = CwtnPluginName(classCode);
+		if (pluginName && IsPluginLoaded(pluginName) && !IsCwtnPaused())
 		{
 			m_cwtnClass = classCode;
 			RunCommandList(ReplaceClass(settings.hazard_cwtn_pause_command, classCode));

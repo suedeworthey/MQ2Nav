@@ -152,7 +152,7 @@ It never fights you:
 |---|---|---|
 | Extra start commands | `/squelch /stick off;/squelch /moveto off;/squelch /afollow off` | Run when the move starts |
 | Pause the running macro | on | `/mqpause on`, then `/mqpause off` (only if a macro is running and wasn't already paused) |
-| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if `MQ2<class>` (e.g. MQ2War) is loaded and `${CWTN.Paused}` isn't already TRUE |
+| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` isn't already TRUE |
 | Extra end commands | (none) | Run when the move ends |
 
 `{class}` is your three-letter class code in lower case (`war`, `enc`, ...). Commands are `;`-separated. Edit them in the Tools tab or with `/nav ini`.
@@ -161,7 +161,7 @@ It never fights you:
     Nav can't know who you were sticking to or following, so it only turns them off. Plugins like MQ2AFNuke re-stick on their own. For plain follow setups, put the command in *Extra end commands*, e.g. `/afollow spawn Leadername`.
 
 !!! warning "CWTN plugins"
-    The default CWTN pause/resume commands are a best guess. Check them against your CWTN plugin's documentation and adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand`.
+    The pause syntax (`/brd`, `/clr`, `/enc ... pause on|off`) matches the CWTN command references on RedGuides. The `${CWTN.Paused}` check isn't documented anywhere: if that TLO doesn't exist, nav can't tell that you paused the plugin yourself, and resumes it after the move. Adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if your plugin differs.
 
 **MQ2AFNuke** and **MQ2Heals** recognise autonomous moves directly. While one is in progress they don't pull, stick, chase, navigate or start casts. They pick up where they left off afterwards.
 
