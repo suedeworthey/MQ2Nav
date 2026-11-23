@@ -230,6 +230,208 @@ void OffMeshConnectionTool::handleMenu()
 			m_state->m_modified = false;
 		}
 	}
+
+	ImGui::NewLine();
+	DrawDropLinkGenerator();
+}
+
+//----------------------------------------------------------------------------
+// drop link generator
+
+void OffMeshConnectionTool::DrawDropLinkGenerator()
+{
+	if (!ImGui::CollapsingHeader("Generate drop links"))
+		return;
+
+	DropLinkSettings& s = m_state->m_dropSettings;
+
+	ImGui::TextWrapped("Finds ledges (and optionally window sills) with lower navmesh below and proposes "
+		"one-way drop links where dropping saves a long walk. Review the preview, then add them.");
+
+	ImGui::DragFloatRange2("Drop height", &s.minDrop, &s.maxDrop, 0.5f, 1.f, 1000.f, "min %.0f", "max %.0f");
+	ImGui::DragFloat("Safe drop height", &s.safeDrop, 0.5f, 1.f, 1000.f, "%.0f");
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Up to this height: \"Drop\" (taken if MQ2Nav's MaxSafeDropHeight allows it).\nHigher: \"Drop (levitate)\", only taken while levitating.");
+	ImGui::DragFloat("Minimum shortcut", &s.minShortcut, 1.f, 0.f, 1000.f, "%.0f");
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Only where walking down is at least this much longer than the drop.");
+	ImGui::DragFloat("Sample spacing", &s.sampleSpacing, 0.25f, 1.f, 50.f, "%.1f");
+	ImGui::DragFloat("Landing distance", &s.probeDistance, 0.25f, 0.5f, 30.f, "%.1f");
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("How far past the ledge (plus the agent radius) to land.");
+	ImGui::DragFloat("Minimum separation", &s.minSeparation, 0.5f, 1.f, 200.f, "%.0f");
+
+	ImGui::Checkbox("Drop over low walls / window sills", &s.sills);
+	if (s.sills)
+	{
+		ImGui::DragFloat("Highest sill", &s.sillHeight, 0.25f, 0.5f, 30.f, "%.1f");
+		ImGui::DragFloat("Sill depth", &s.sillDepth, 0.25f, 0.f, 30.f, "%.1f");
+	}
+
+	s.minDrop = std::max(1.f, s.minDrop);
+	s.maxDrop = std::max(s.minDrop + 1.f, s.maxDrop);
+	s.sampleSpacing = std::max(1.f, s.sampleSpacing);
+
+	auto navMesh = m_meshTool->GetNavMesh();
+	const bool canSearch = navMesh && navMesh->GetNavMesh() && m_meshTool->getInputGeom()
+		&& !m_meshTool->isBuildingTiles();
+
+	ImGui::BeginDisabled(!canSearch);
+	if (ImGui::Button("Find drop links"))
+		FindDropLinks();
+	ImGui::EndDisabled();
+
+	ImGui::SameLine();
+	if (ImGui::Button("Remove generated links"))
+		RemoveGeneratedDropLinks();
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Delete every connection named \"%s ...\" (links added by this generator).", DROP_LINK_GENERATED_PREFIX);
+
+	if (!m_state->m_dropSearched)
+		return;
+
+	auto& candidates = m_state->m_dropCandidates;
+	const DropLinkStats& st = m_state->m_dropStats;
+	ImGui::Text("%d found in %.0f ms", static_cast<int>(candidates.size()), st.timeMs);
+	if (ImGui::IsItemHovered())
+	{
+		ImGui::SetTooltip("%d open edges, %d probes, %d landings\n%d blocked by geometry, %d not a shortcut, %d next to another link",
+			st.boundaryEdges, st.probes, st.landings, st.blocked, st.noShortcut, st.tooClose);
+	}
+
+	if (candidates.empty())
+		return;
+
+	if (ImGui::SmallButton("All"))
+		for (auto& c : candidates) c.selected = true;
+	ImGui::SameLine();
+	if (ImGui::SmallButton("None"))
+		for (auto& c : candidates) c.selected = false;
+	ImGui::SameLine();
+	if (ImGui::SmallButton("Only Drop"))
+		for (auto& c : candidates) c.selected = !c.levitate;
+
+	m_state->m_dropHighlight = -1;
+	ImGui::BeginChild("DropCandidates", ImVec2(0, 200), true);
+	for (size_t i = 0; i < candidates.size(); ++i)
+	{
+		DropLinkCandidate& c = candidates[i];
+		ImGui::PushID(static_cast<int>(i));
+		std::string walk = c.walkDistance < 0.f ? std::string("no walking route") : fmt::format("walk {:.0f}", c.walkDistance);
+		std::string label = fmt::format("{:.0f} ft{}{}, {} ({:.0f} {:.0f} {:.0f})", c.height,
+			c.levitate ? " levitate" : "", c.overSill ? " over sill" : "", walk,
+			c.start.x, c.start.z, c.start.y);
+		ImGui::Checkbox(label.c_str(), &c.selected);
+		if (ImGui::IsItemHovered())
+			m_state->m_dropHighlight = static_cast<int>(i);
+		ImGui::PopID();
+	}
+	ImGui::EndChild();
+
+	int selected = static_cast<int>(std::count_if(candidates.begin(), candidates.end(),
+		[](const DropLinkCandidate& c) { return c.selected; }));
+
+	ImGui::BeginDisabled(selected == 0 || m_meshTool->isBuildingTiles());
+	if (ImGui::Button(fmt::format("Add {} link(s)", selected).c_str()))
+		AddDropLinks();
+	ImGui::EndDisabled();
+	ImGui::SameLine();
+	if (ImGui::Button("Clear preview"))
+	{
+		candidates.clear();
+		m_state->m_dropSearched = false;
+	}
+}
+
+void OffMeshConnectionTool::FindDropLinks()
+{
+	auto navMesh = m_meshTool->GetNavMesh();
+	InputGeom* geom = m_meshTool->getInputGeom();
+	if (!navMesh || !navMesh->GetNavMesh() || !geom)
+		return;
+
+	m_state->m_dropCandidates = GenerateDropLinks(*navMesh->GetNavMesh(), *geom, navMesh->GetNavMeshConfig(),
+		m_state->m_dropSettings, navMesh->GetConnections(), m_state->m_dropStats);
+	m_state->m_dropSearched = true;
+}
+
+void OffMeshConnectionTool::AddDropLinks()
+{
+	auto navMesh = m_meshTool->GetNavMesh();
+	if (!navMesh)
+		return;
+
+	std::vector<dtTileRef> tiles;
+	for (const DropLinkCandidate& c : m_state->m_dropCandidates)
+	{
+		if (!c.selected)
+			continue;
+
+		auto connection = std::make_unique<OffMeshConnection>();
+		connection->start = c.start;
+		connection->end = c.end;
+		connection->areaType = static_cast<uint8_t>(c.levitate ? PolyArea::LevDrop : PolyArea::Drop);
+		connection->bidirectional = false;
+		connection->name = fmt::format("{} {:.0f}", DROP_LINK_GENERATED_PREFIX, c.height);
+		connection->valid = false;
+
+		OffMeshConnection* conn = navMesh->AddConnection(std::move(connection));
+		m_state->UpdateConnection(conn);
+		if (!conn->valid)
+		{
+			navMesh->DeleteConnectionById(conn->id);
+			continue;
+		}
+
+		for (const glm::vec3& point : { c.start, c.end })
+		{
+			auto pointTiles = navMesh->GetTileRefsForPoint(point);
+			tiles.insert(tiles.end(), pointTiles.begin(), pointTiles.end());
+		}
+	}
+
+	std::sort(tiles.begin(), tiles.end());
+	tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+	if (!tiles.empty())
+		m_meshTool->RebuildTiles(tiles);
+
+	// added ones are now connections; keep the ones that weren't selected for another look
+	auto& candidates = m_state->m_dropCandidates;
+	candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+		[](const DropLinkCandidate& c) { return c.selected; }), candidates.end());
+	if (candidates.empty())
+		m_state->m_dropSearched = false;
+}
+
+void OffMeshConnectionTool::RemoveGeneratedDropLinks()
+{
+	auto navMesh = m_meshTool->GetNavMesh();
+	if (!navMesh)
+		return;
+
+	const std::string_view prefix = DROP_LINK_GENERATED_PREFIX;
+	std::vector<uint32_t> ids;
+	for (const auto& conn : navMesh->GetConnections())
+	{
+		if (std::string_view(conn->name).substr(0, prefix.size()) == prefix)
+			ids.push_back(conn->id);
+	}
+
+	std::vector<dtTileRef> tiles;
+	for (uint32_t id : ids)
+	{
+		auto connTiles = navMesh->GetTilesIntersectingConnection(id);
+		tiles.insert(tiles.end(), connTiles.begin(), connTiles.end());
+		navMesh->DeleteConnectionById(id);
+	}
+
+	if (std::find(ids.begin(), ids.end(), m_state->m_currentConnectionId) != ids.end())
+		reset();
+
+	std::sort(tiles.begin(), tiles.end());
+	tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+	if (!tiles.empty())
+		m_meshTool->RebuildTiles(tiles);
 }
 
 void OffMeshConnectionTool::handleClick(const glm::vec3& s, const glm::vec3& p, bool shift)
@@ -348,6 +550,20 @@ void OffMeshConnectionToolState::handleRender()
 			connection->bidirectional ? 4.f : 0.0f, 4.f,
 			connection->id == m_currentConnectionId ? activeColor : connection->valid ? conColor : badColor);
 	}
+
+	// drop link preview: orange = Drop, purple = Drop (levitate), grey = not selected
+	for (size_t i = 0; i < m_dropCandidates.size(); ++i)
+	{
+		const DropLinkCandidate& c = m_dropCandidates[i];
+		unsigned int color = static_cast<int>(i) == m_dropHighlight ? activeColor
+			: !c.selected ? duRGBA(128, 128, 128, 128)
+			: c.levitate ? duRGBA(170, 80, 255, 220) : duRGBA(255, 140, 0, 220);
+
+		duAppendCircle(&dd, c.start.x, c.start.y + 0.1f, c.start.z, s * 0.5f, color);
+		duAppendCircle(&dd, c.end.x, c.end.y + 0.1f, c.end.z, s * 0.5f, color);
+		duAppendArc(&dd, c.start.x, c.start.y, c.start.z, c.end.x, c.end.y, c.end.z, 0.25f, 0.f, 4.f, color);
+	}
+
 	dd.end();
 	dd.depthMask(true);
 }

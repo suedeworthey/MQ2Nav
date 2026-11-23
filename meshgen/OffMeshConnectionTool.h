@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/NavMeshData.h"
+#include "meshgen/DropLinkGenerator.h"
 #include "meshgen/NavMeshTool.h"
 
 #include <cstdint>
@@ -31,6 +32,11 @@ public:
 		const glm::mat4& model, const glm::ivec4& view) override;
 
 private:
+	void DrawDropLinkGenerator();
+	void FindDropLinks();
+	void AddDropLinks();
+	void RemoveGeneratedDropLinks();
+
 	NavMeshTool* m_meshTool = nullptr;
 	OffMeshConnectionToolState* m_state = nullptr;
 
@@ -63,4 +69,11 @@ private:
 	OffMeshConnection m_editConnection;
 	uint32_t m_currentConnectionId = 0;
 	bool m_modified = false;
+
+	// drop link generator: settings and the current preview (kept while switching tools)
+	DropLinkSettings m_dropSettings;
+	std::vector<DropLinkCandidate> m_dropCandidates;
+	DropLinkStats m_dropStats;
+	bool m_dropSearched = false;
+	int m_dropHighlight = -1;
 };

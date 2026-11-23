@@ -19,7 +19,7 @@ Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] 
 `/nav trigger add "<chat text>" seek|avoid|enable|disable <rule> [for=<seconds>]`: switch a hazard rule when an emote or shout shows up, e.g. "stand in the circle now" / "get out of the circle". Supports `#*#` wildcards; `/nav trigger test` tries a line without the encounter.
 
 **Ledge drop links** (see [docs/drop-links.md](docs/drop-links.md))
-New *Drop* and *Drop (levitate)* connection areas in MeshGenerator: one-way shortcuts off ledges that are only taken when the fall is within `MaxSafeDropHeight` or while levitating.
+New *Drop* and *Drop (levitate)* connection areas in MeshGenerator: one-way shortcuts off ledges that are only taken when the fall is within `MaxSafeDropHeight` or while levitating. The Connections tool can generate them for a whole zone (*Generate drop links*), optionally over window sills and low walls.
 
 **searchradius / searchorigin options**
 Restrict a path to navmesh within a radius of a point, e.g. to keep pulls inside a camp.
