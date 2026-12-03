@@ -124,7 +124,7 @@ works with `hard=40`; `dist=10` does not.
 
 ### When a hazard blocks an active path
 
-Nav repaths whenever a hazard is added, moves or disappears. If a moving hazard cuts off the only way while you're walking, navigation stops and reports *Navigation stopped: …*. Other plugins see a `NavFailed` event. You stand still rather than walk through it.
+Nav repaths whenever a hazard is added, moves or disappears. If a moving hazard cuts off the only way while you're walking, navigation stops and reports *Navigation stopped: …*. Other plugins see `NavCanceled` (as for any stopped command) followed by `NavFailed`. You stand still rather than walk through it.
 
 ## Autonomy
 
@@ -136,9 +136,35 @@ With autonomy on (`/nav hazard on`, saved per zone), MQ2Nav reacts to hazards ev
 4. While it moves you, anything else that steers you is paused (below), then resumed when you arrive.
 5. If you were navigating somewhere, that command is re-issued from where you are. If its target despawned in the meantime, it isn't.
 
-If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If no safe spot exists, it logs a warning, holds position and tries again a little later. A move that hasn't arrived after 15 seconds (rooted, stuck) is abandoned. A command interrupted more than 30 seconds ago isn't resumed.
+If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If no safe spot exists, it logs a warning, holds position and tries again a little later. A move that hasn't arrived after 15 seconds plus time for the length of the walk (rooted, stuck) is abandoned. A command interrupted more than 30 seconds ago isn't resumed.
 
 With *Also move when only inside the soft radius* on, the escape spot is outside the soft radius too.
+
+### Return points
+
+By default an escape goes to the nearest safe spot around the hazard. Often there's a better place: the camp spot, or the rest of the raid by the boss. Give the rule a **return point** and autonomy goes there instead:
+
+```eqcommand
+/nav avoid add "Ritual Circle" hard=12 return=raid
+/nav avoid return "swirling void" here
+```
+
+| `return=` | Goes to |
+|---|---|
+| `here` | Where you are standing when you set it (saved as a location) |
+| `"<y> <x> [z]"` | A location, in the same order as `/nav loc` and `/loc`. Quote it, or use commas: `return=120,-340`. Without z, the floor nearest your own height is used. |
+| `wp:<name>` | A waypoint recorded with `/nav rwp <name>` (looked up when needed, so re-recording it moves the return point) |
+| `group` | The middle of your group members who aren't standing in a hazard |
+| `raid` | The same for your raid; your group when you're not in one |
+| `spawn:<name>` | The nearest spawn whose name contains the text, e.g. `spawn:Tankname` |
+| `none` | No return point (the default) |
+
+* Nav picks a safe spot within `HazardReturnRadius` (10) of the point, varied each time like any escape, and preferring spots close to the point.
+* The usual rules still apply: the path never enters another hazard, the spot is outside every hazard, and anchors (heal range) and seek zones still count.
+* If the point can't be used (the waypoint or spawn doesn't exist, everyone else is in a hazard, or nothing near it is safe and reachable), nav says so once and escapes to the nearest safe spot instead.
+* Only autonomy uses return points. If your macro or plugin moves you itself, it doesn't need one.
+
+Set, change or clear the return point of an existing rule with `/nav avoid return <id|"name"> <where>|none`. Return points are saved with the rule.
 
 It never fights you:
 
@@ -152,7 +178,7 @@ It never fights you:
 |---|---|---|
 | Extra start commands | `/squelch /stick off;/squelch /moveto off;/squelch /afollow off` | Run when the move starts |
 | Pause the running macro | on | `/mqpause on`, then `/mqpause off` (only if a macro is running and wasn't already paused) |
-| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` isn't already TRUE |
+| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` is FALSE |
 | Extra end commands | (none) | Run when the move ends |
 
 `{class}` is your three-letter class code in lower case (`war`, `enc`, ...). Commands are `;`-separated. Edit them in the Tools tab or with `/nav ini`.
@@ -161,7 +187,7 @@ It never fights you:
     Nav can't know who you were sticking to or following, so it only turns them off. Plugins like MQ2AFNuke re-stick on their own. For plain follow setups, put the command in *Extra end commands*, e.g. `/afollow spawn Leadername`.
 
 !!! warning "CWTN plugins"
-    The pause syntax (`/brd`, `/clr`, `/enc ... pause on|off`) matches the CWTN command references on RedGuides. The `${CWTN.Paused}` check isn't documented anywhere: if that TLO doesn't exist, nav can't tell that you paused the plugin yourself, and resumes it after the move. Adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if your plugin differs.
+    The pause syntax (`/brd`, `/clr`, `/enc ... pause on|off`) matches the CWTN command references on RedGuides. The `${CWTN.Paused}` check isn't documented anywhere. If it doesn't return TRUE or FALSE, nav can't tell whether you paused the plugin yourself, so it leaves the plugin alone (and warns once) rather than risk un-pausing it after the move. Adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if your plugin differs.
 
 **MQ2AFNuke** and **MQ2Heals** recognise autonomous moves directly. While one is in progress they don't pull, stick, chase, navigate or start casts. They pick up where they left off afterwards.
 
@@ -194,7 +220,7 @@ Here the circle is normally avoided. When the first emote shows up it becomes a 
 * **Target:** a rule's name in quotes: every rule with exactly that name. If you keep both an avoid and a seek rule for the same spawn, add `only=avoid` or `only=seek` to pick one. You can also give a rule id; it's saved as that rule's name and mode, since ids change when rules are removed.
 * **`for=<seconds>`:** undo the change after that long (at most a day). Firing again while it's active restarts the timer; when two timed triggers overlap, the later end time counts. Without `for=`, the change lasts until another trigger changes it back or you zone.
 * A trigger's change is **not saved**: the rule keeps its configured mode and enabled state in the INI, so it starts out that way the next time you zone in. `/nav avoid list` lists it under its configured mode and shows the trigger's change. Enabling or disabling the rule yourself makes your choice the configured state.
-* An avoid rule switched to seek uses its hard radius as the seek radius, with no inner limit.
+* An avoid rule switched to seek uses its hard radius as the seek radius (`HazardDefaultHard` if it has none), with no inner limit.
 * **Lines from players are ignored** (says, tells, shouts, group/raid/guild chat, emotes by a player), so nobody can fire your triggers by typing the text. Turn on `HazardTriggerFromPlayers` (or *Also react to lines from players* in the panel) if an encounter needs it.
 * The change applies within one pulse: paths recalculate and autonomy reacts (after its usual reaction time).
 
@@ -219,7 +245,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
 === "Pathing"
     | Key | Default | Meaning |
     |---|---|---|
-    | `HazardsEnabled` | 1 | Apply hazards to path calculations at all |
+    | `HazardsEnabled` | 1 | Apply hazards to path calculations at all. Off only changes routes; tracking, autonomy and the inside/distance checks keep working. |
     | `HazardDefaultHard` | 15 | Hard radius when a rule doesn't give one |
     | `HazardDefaultSoft` | 25 | Soft radius when a rule doesn't give one |
     | `HazardRampageMargin` | 5 | Added to melee range for `rampage` radii |
@@ -248,9 +274,10 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardCandidateRandomWeight` | 0.15 | How much randomness goes into the choice |
     | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |
     | `HazardAnchorWeight` | 1000 | How strongly spots near an anchor (heal target) are preferred |
+    | `HazardReturnRadius` | 10 | How far from a rule's [return point](#return-points) the escape spot may be |
     | `HazardSeekGraceMs` | 500 | How long you may be outside a seek zone before nav moves you back |
     | `HazardTriggerFromPlayers` | 0 | Let lines spoken by players fire [triggers](#triggers) |
-    | `HazardMoveTimeoutMs` | 15000 | Give up on a move that hasn't arrived by then |
+    | `HazardMoveTimeoutMs` | 15000 | Give up on a move that hasn't arrived by then (plus 100 ms per unit of path, for long walks) |
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
     | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
     | `HazardPauseMacro` | 1 | `/mqpause` a running macro during the move |
@@ -274,12 +301,12 @@ Rules, triggers and the autonomy switch are stored per zone in `MQ2Nav.ini`:
 ```ini
 [Hazards:sseru]
 Autonomy=1
-Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1
-Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1
+Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1|loc:120.00 -340.00 12.50
+Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1|raid
 Trigger1=seek|Ritual Circle|20|any|#*#draws power from the circle#*#
 ```
 
-Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled. Trigger fields: action, target rule name, seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
+Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none). Trigger fields: action, target rule name, seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
 
 ## Limits and troubleshooting
 

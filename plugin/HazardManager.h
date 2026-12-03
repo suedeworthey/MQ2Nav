@@ -40,6 +40,28 @@ constexpr float kHazardRadiusDefault = -1.f;
 enum class HazardMode : uint8_t { Avoid, Seek };
 enum class HazardInsideAction : uint8_t { Flee, Hold };
 
+// Where autonomy goes when it gets you out of this hazard (return=), instead of the nearest safe spot
+// around it. If nothing near the return point is safe and reachable, the usual escape is used.
+enum class HazardReturnType : uint8_t
+{
+	None,
+	Loc,        // a fixed spot (return="y x [z]" or return=here)
+	Waypoint,   // a /nav waypoint, looked up when it's needed (return=wp:<name>)
+	Group,      // the middle of your group members that aren't in a hazard (return=group)
+	Raid,       // the same for your raid (return=raid)
+	Spawn,      // the nearest spawn whose name contains the text, e.g. the main tank (return=spawn:<name>)
+};
+
+struct HazardReturn
+{
+	HazardReturnType type = HazardReturnType::None;
+	glm::vec3 eqPos{ 0.f };   // Loc: EQ x, y, z
+	bool hasZ = false;        // Loc: z given (otherwise your own floor height is used)
+	std::string name;         // Waypoint / Spawn
+
+	bool IsSet() const { return type != HazardReturnType::None; }
+};
+
 struct HazardRule
 {
 	int id = 0;
@@ -55,6 +77,7 @@ struct HazardRule
 	float arcCenterDeg = 0.f;            // relative to the spawn's facing; 0 = front, 180 = back
 	float arcWidthDeg = 360.f;           // 360 = full circle
 	HazardInsideAction inside = HazardInsideAction::Flee;
+	HazardReturn returnTo;               // avoid only: where autonomy goes when escaping (return=)
 	bool sticky = true;                  // keep tracking a matched spawn even if its name/type changes
 	bool enabled = true;
 	bool transient = false;              // added through the API without persisting
@@ -171,8 +194,14 @@ public:
 	void ClearRules(bool transientOnly = false, const HazardMode* mode = nullptr);
 	bool SetRuleEnabled(int id, bool enabled);
 	bool SetRuleMode(int id, HazardMode mode);
+	bool SetRuleReturn(int id, const HazardReturn& ret);
 
 	const std::vector<HazardRule>& GetRules() const { return m_rules; }
+	const HazardRule* GetRule(int id) const { return FindRule(id); }
+
+	// parse a return= value ("here", "y x [z]", "wp:<name>", "group", "raid", "spawn:<name>", "none")
+	static bool ParseReturn(std::string_view text, HazardReturn& out, std::string& error);
+	static std::string ReturnToString(const HazardReturn& ret);
 	std::string DescribeRule(const HazardRule& rule) const;
 
 	//------------------------------------------------------------------------
@@ -305,6 +334,8 @@ private:
 	std::vector<RuleRevert> m_reverts;
 
 	std::vector<Instance> m_instances;
+	// settings the cached polygon classification was built with (soft mult, boundary mult, height extent)
+	glm::vec3 m_classifyKey{ -1.f };
 	bool m_dirty = true;             // snapshot needs a rebuild
 	bool m_overlayDirty = true;      // in-world overlay needs a redraw
 	bool m_rescanRequested = true;
@@ -327,6 +358,8 @@ private:
 	mq::Signal<>::ScopedConnection m_meshChangedConn;
 };
 
-// convenience accessors used by NavigationPath
+// The current snapshot, whether or not hazards apply to pathing (autonomy, inside/distance queries).
 std::shared_ptr<const HazardSnapshot> GetHazardSnapshot();
+// The snapshot for path calculations: null while hazard pathing is off (HazardsEnabled).
+std::shared_ptr<const HazardSnapshot> GetPathingHazardSnapshot();
 uint64_t GetHazardVersion();

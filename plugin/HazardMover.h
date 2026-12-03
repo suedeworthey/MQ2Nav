@@ -21,6 +21,7 @@
 
 class HazardManager;
 struct HazardSnapshot;
+struct HazardReturn;
 
 class HazardMover
 {
@@ -66,7 +67,16 @@ private:
 
 	bool PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, bool hardBreach);
 	void AbortMove(NavEndReason reason);   // stop our own move and finish it
-	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId);
+	// pathLength extends the move's timeout, so a far-away return point isn't given up on
+	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength);
+
+	// escape to the rule's return point (return=); false if no safe, reachable spot is near it
+	bool PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, const HazardReturn& ret);
+	// where the return point is right now, in EQ coordinates (z only meaningful when *hasZ)
+	bool ResolveReturnPoint(const HazardSnapshot& snapshot, const HazardReturn& ret, glm::vec3& eqPos, bool* hasZ) const;
+	// is a spot one autonomy would immediately want to leave again (inside a hard radius, or a soft one
+	// when soft breaches are evaded)?
+	bool IsUnsafeSpot(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const;
 
 	// seek: index of the entry to move into (nearest one of the first unsatisfied seek rule), or -1
 	int FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const;
@@ -134,10 +144,12 @@ private:
 	// what RunStartCommands paused, so RunEndCommands only resumes those
 	bool m_pausedMacro = false;
 	bool m_pausedCwtn = false;
+	bool m_warnedCwtnUnknown = false;
 	std::string m_cwtnClass;
 
 	std::vector<Candidate> m_lastCandidates;
 	uint32_t m_lastFailedSpawnId = 0;
+	int m_lastReturnFailedRuleId = 0;      // "return point unusable" is logged once per rule
 
 	std::mt19937 m_rng;
 

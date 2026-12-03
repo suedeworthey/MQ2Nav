@@ -232,9 +232,18 @@ int HazardSnapshot::FindCrossing(const glm::vec3& a, const glm::vec3& b, float h
 
 std::shared_ptr<const HazardSnapshot> GetHazardSnapshot()
 {
-	if (!g_mq2Nav || !nav::GetSettings().hazards_enabled)
+	if (!g_mq2Nav)
 		return nullptr;
 	return g_mq2Nav->Get<HazardManager>()->GetSnapshot();
+}
+
+std::shared_ptr<const HazardSnapshot> GetPathingHazardSnapshot()
+{
+	// "/nav hazard pathing off" only takes hazards out of path calculations; tracking, autonomy and the
+	// inside/distance queries keep using the snapshot
+	if (!nav::GetSettings().hazards_enabled)
+		return nullptr;
+	return GetHazardSnapshot();
 }
 
 uint64_t GetHazardVersion()
@@ -590,16 +599,20 @@ void HazardManager::ResolveRadii(Instance& inst, const HazardRule& rule, PlayerC
 	float hard, soft;
 	if (rule.mode == HazardMode::Seek)
 	{
-		// outer: stay within; inner: but not closer than (0 = no inner limit)
-		hard = resolve(rule.hard, settings.hazard_seek_default_radius);
-		soft = resolve(rule.soft, 0.f);
-
-		// an avoid rule flipped to seek by a trigger has an avoid-style soft (a standoff outside hard):
-		// that's not an inner limit. Real seek rules keep the old clamp.
+		// An avoid rule flipped to seek by a trigger uses its own hard radius (default: the avoid default),
+		// so the seek zone matches the red ring the player sees. Its soft is an avoid-style standoff
+		// outside hard, not an inner limit.
 		if (rule.ConfiguredMode() == HazardMode::Avoid)
+		{
+			hard = resolve(rule.hard, settings.hazard_default_hard);
 			soft = 0.f;
+		}
 		else
-			soft = std::clamp(soft, 0.f, hard * 0.9f);
+		{
+			// outer: stay within; inner: but not closer than (0 = no inner limit)
+			hard = resolve(rule.hard, settings.hazard_seek_default_radius);
+			soft = std::clamp(resolve(rule.soft, 0.f), 0.f, hard * 0.9f);
+		}
 	}
 	else
 	{
@@ -632,6 +645,18 @@ void HazardManager::RefreshInstances()
 {
 	auto& settings = nav::GetSettings();
 	const float headingEpsilon = settings.hazard_heading_epsilon_deg * 512.f / 360.f;
+
+	// The cached polygon classification bakes in these settings. They can change from the panel,
+	// /nav ini or /nav load: reclassify everything when they do, even hazards that never move.
+	const glm::vec3 classifyKey{ settings.hazard_soft_cost_mult, settings.hazard_boundary_cost_mult,
+		settings.hazard_height_extent };
+	if (classifyKey != m_classifyKey)
+	{
+		m_classifyKey = classifyKey;
+		for (Instance& inst : m_instances)
+			inst.polysValid = false;
+		m_dirty = true;
+	}
 
 	for (auto it = m_instances.begin(); it != m_instances.end();)
 	{
@@ -1005,7 +1030,7 @@ void HazardManager::UpdateVisuals()
 
 bool HazardManager::IsPlayerInsideHazard(std::string* hazardName) const
 {
-	auto snapshot = GetHazardSnapshot();
+	auto snapshot = m_snapshot;
 	if (!snapshot)
 		return false;
 
@@ -1020,7 +1045,7 @@ bool HazardManager::IsPlayerInsideHazard(std::string* hazardName) const
 
 float HazardManager::GetHazardDistance(const glm::vec3& eqPos) const
 {
-	auto snapshot = GetHazardSnapshot();
+	auto snapshot = m_snapshot;
 	if (!snapshot)
 		return FLT_MAX;
 
@@ -1039,6 +1064,119 @@ float HazardManager::GetHazardDistance(const glm::vec3& eqPos) const
 
 //============================================================================
 // rules
+
+bool HazardManager::ParseReturn(std::string_view text, HazardReturn& out, std::string& error)
+{
+	// spaces and surrounding quotes (the command passes the rest of the line through as typed)
+	while (!text.empty() && (text.front() == ' ' || text.front() == '"')) text.remove_prefix(1);
+	while (!text.empty() && (text.back() == ' ' || text.back() == '"')) text.remove_suffix(1);
+
+	HazardReturn ret;
+	auto startsWith = [&](std::string_view prefix)
+	{
+		return text.size() >= prefix.size() && mq::ci_equals(text.substr(0, prefix.size()), prefix);
+	};
+
+	if (text.empty() || mq::ci_equals(text, "none") || mq::ci_equals(text, "off"))
+	{
+		out = ret;
+		return true;
+	}
+
+	if (text.find('|') != std::string_view::npos)
+	{
+		error = "return= can't contain '|'";
+		return false;
+	}
+
+	if (mq::ci_equals(text, "group"))
+	{
+		ret.type = HazardReturnType::Group;
+	}
+	else if (mq::ci_equals(text, "raid"))
+	{
+		ret.type = HazardReturnType::Raid;
+	}
+	else if (mq::ci_equals(text, "here"))
+	{
+		PlayerClient* me = pControlledPlayer ? pControlledPlayer : pLocalPlayer;
+		if (!me)
+		{
+			error = "return=here needs you to be in game";
+			return false;
+		}
+		ret.type = HazardReturnType::Loc;
+		ret.eqPos = { me->X, me->Y, me->FloorHeight };
+		ret.hasZ = true;
+	}
+	else if (startsWith("wp:") || startsWith("waypoint:"))
+	{
+		ret.type = HazardReturnType::Waypoint;
+		ret.name = std::string(text.substr(text.find(':') + 1));
+	}
+	else if (startsWith("spawn:"))
+	{
+		ret.type = HazardReturnType::Spawn;
+		ret.name = std::string(text.substr(text.find(':') + 1));
+	}
+	else
+	{
+		// "y x [z]", the same order as /nav loc and /loc; spaces or commas
+		std::string_view coords = startsWith("loc:") ? text.substr(4) : text;
+		std::string normalized(coords);
+		std::replace(normalized.begin(), normalized.end(), ',', ' ');
+
+		std::vector<float> values;
+		for (std::string_view part : mq::split_view(normalized, ' '))
+		{
+			if (part.empty())
+				continue;
+			float value = GetFloatFromString(part, FLT_MAX);
+			if (value == FLT_MAX)
+			{
+				values.clear();
+				break;
+			}
+			values.push_back(value);
+		}
+
+		if (values.size() != 2 && values.size() != 3)
+		{
+			error = fmt::format("bad return '{}' (here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\"|none)", text);
+			return false;
+		}
+
+		ret.type = HazardReturnType::Loc;
+		ret.eqPos = { values[1], values[0], values.size() == 3 ? values[2] : 0.f };
+		ret.hasZ = values.size() == 3;
+	}
+
+	if ((ret.type == HazardReturnType::Waypoint || ret.type == HazardReturnType::Spawn) && ret.name.empty())
+	{
+		error = fmt::format("return={} needs a name", ret.type == HazardReturnType::Waypoint ? "wp:" : "spawn:");
+		return false;
+	}
+
+	out = ret;
+	return true;
+}
+
+std::string HazardManager::ReturnToString(const HazardReturn& ret)
+{
+	switch (ret.type)
+	{
+	case HazardReturnType::None: return {};
+	case HazardReturnType::Group: return "group";
+	case HazardReturnType::Raid: return "raid";
+	case HazardReturnType::Waypoint: return fmt::format("wp:{}", ret.name);
+	case HazardReturnType::Spawn: return fmt::format("spawn:{}", ret.name);
+	case HazardReturnType::Loc:
+		return ret.hasZ
+			? fmt::format("loc:{:.2f} {:.2f} {:.2f}", ret.eqPos.y, ret.eqPos.x, ret.eqPos.z)
+			: fmt::format("loc:{:.2f} {:.2f}", ret.eqPos.y, ret.eqPos.x);
+	}
+	return {};
+}
 
 bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule& out, std::string& error) const
 {
@@ -1107,6 +1245,16 @@ bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule
 			if (mq::ci_equals(value, "flee")) rule.inside = HazardInsideAction::Flee;
 			else if (mq::ci_equals(value, "hold")) rule.inside = HazardInsideAction::Hold;
 			else { error = fmt::format("bad inside '{}' (flee|hold)", value); return false; }
+		}
+		else if (mq::ci_equals(key, "return"))
+		{
+			if (mode != HazardMode::Avoid)
+			{
+				error = "return= only applies to avoid rules";
+				return false;
+			}
+			if (!ParseReturn(value, rule.returnTo, error))
+				return false;
 		}
 		else if (mq::ci_equals(key, "sticky"))
 		{
@@ -1244,6 +1392,22 @@ bool HazardManager::SetRuleMode(int id, HazardMode mode)
 	return false;
 }
 
+bool HazardManager::SetRuleReturn(int id, const HazardReturn& ret)
+{
+	for (HazardRule& rule : m_rules)
+	{
+		if (rule.id == id)
+		{
+			// only the mover reads it, when it plans the next escape: nothing to rebuild
+			rule.returnTo = ret;
+			if (!rule.transient)
+				SaveRules();
+			return true;
+		}
+	}
+	return false;
+}
+
 std::string HazardManager::DescribeRule(const HazardRule& rule) const
 {
 	std::string text = fmt::format("{} \"{}\"", rule.mode == HazardMode::Seek ? "seek" : "avoid", rule.pattern);
@@ -1259,6 +1423,11 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 		text += fmt::format(" arc={:g},{:g}", rule.arcCenterDeg, rule.arcWidthDeg);
 	if (rule.inside == HazardInsideAction::Hold)
 		text += " inside=hold";
+	if (rule.returnTo.IsSet())
+	{
+		std::string ret = ReturnToString(rule.returnTo);
+		text += ret.find(' ') != std::string::npos ? fmt::format(" return=\"{}\"", ret) : fmt::format(" return={}", ret);
+	}
 	if (!rule.sticky)
 		text += " sticky=off";
 	return text;
@@ -1771,7 +1940,8 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 	const HazardMode mode = rule.savedMode.value_or(rule.mode);
 	const bool enabled = rule.savedEnabled.value_or(rule.enabled);
 
-	return fmt::format("{}|{}|{}|{}|{}|{:g}|{:g}|{}|{}|{}",
+	// the return point is an optional 11th field: rule lines without it (older builds) still load
+	return fmt::format("{}|{}|{}|{}|{}|{:g}|{:g}|{}|{}|{}|{}",
 		mode == HazardMode::Avoid ? "avoid" : "seek",
 		rule.pattern,
 		rule.groundItem ? "ground" : SpawnTypeToString(rule.spawnType),
@@ -1781,7 +1951,8 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 		rule.arcWidthDeg,
 		rule.inside == HazardInsideAction::Hold ? "hold" : "flee",
 		rule.sticky ? 1 : 0,
-		enabled ? 1 : 0);
+		enabled ? 1 : 0,
+		ReturnToString(rule.returnTo));
 }
 
 bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) const
@@ -1810,6 +1981,13 @@ bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) cons
 	rule.inside = mq::ci_equals(parts[7], "hold") ? HazardInsideAction::Hold : HazardInsideAction::Flee;
 	rule.sticky = parts[8] != "0";
 	rule.enabled = parts[9] != "0";
+
+	if (parts.size() >= 11 && rule.mode == HazardMode::Avoid)
+	{
+		std::string error;
+		if (!ParseReturn(parts[10], rule.returnTo, error))
+			SPDLOG_WARN("Hazard: ignoring the return point of rule \"{}\": {}", rule.pattern, error);
+	}
 
 	out = rule;
 	return true;
@@ -1992,10 +2170,12 @@ void HazardManager::PrintStatus() const
 static void HazardHelp()
 {
 	WriteChatf(PLUGIN_MSG "\aoHazard Commands:\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [sticky=on|off]\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [sticky=on|off]\ax");
 	WriteChatf(PLUGIN_MSG "    avoid every spawn whose name contains <name>. hard = never enter, soft = keep this far if possible.");
 	WriteChatf(PLUGIN_MSG "    inside=flee (default) lets paths leave the hazard when you're caught in it; inside=hold refuses to move.");
+	WriteChatf(PLUGIN_MSG "    return=here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\" - with autonomy on, escape to this spot instead of the nearest safe one.");
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid remove <id|\"name\">\ax, \ag/nav avoid list\ax, \ag/nav avoid clear\ax, \ag/nav avoid enable|disable <id>\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav avoid return <id|\"name\"> <here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\"|none>\ax - set or clear a rule's return point");
 	WriteChatf(PLUGIN_MSG "\ag/nav seek add \"<name>\" [type=...] [radius=<n>|rampage] [soft=<n>] [arc=back|...]\ax - with autonomy on, go to and stay within radius of the spawn (not closer than soft). Also remove/list/clear/enable/disable.");
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
@@ -2077,6 +2257,52 @@ bool HazardManager::HandleCommand(const char* line)
 				SPDLOG_ERROR("No {} rule with id {}", cmd, arg);
 			else
 				SetRuleEnabled(id, enable);
+			return true;
+		}
+
+		// /nav avoid return <id|"name"> <here|group|raid|wp:<name>|spawn:<name>|"y x [z]"|none>
+		if (!_stricmp(sub, "return") && mode == HazardMode::Avoid)
+		{
+			const char* rest = GetNextArg(mutableLine, 3);
+			HazardReturn ret;
+			std::string error;
+			if (!arg[0] || !ParseReturn(rest ? rest : "", ret, error))
+			{
+				if (!error.empty())
+					SPDLOG_ERROR("Invalid return point: {}", error);
+				SPDLOG_ERROR("Usage: /nav avoid return <id|\"name\"> here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\"|none");
+				return true;
+			}
+
+			std::vector<int> ids;
+			if (IsNumber(arg))
+			{
+				const HazardRule* rule = FindRule(GetIntFromString(arg, 0));
+				if (rule && rule->ConfiguredMode() == HazardMode::Avoid)
+					ids.push_back(rule->id);
+			}
+			else
+			{
+				for (const HazardRule& rule : m_rules)
+				{
+					if (mq::ci_equals(rule.pattern, arg) && rule.ConfiguredMode() == HazardMode::Avoid)
+						ids.push_back(rule.id);
+				}
+			}
+
+			if (ids.empty())
+			{
+				SPDLOG_ERROR("No avoid rule {}", arg);
+				return true;
+			}
+
+			for (int id : ids)
+			{
+				SetRuleReturn(id, ret);
+				SPDLOG_INFO("Rule {}: {}", id, ret.IsSet()
+					? fmt::format("autonomy returns to {}", ReturnToString(ret))
+					: std::string("return point cleared"));
+			}
 			return true;
 		}
 

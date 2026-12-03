@@ -254,6 +254,9 @@ private:
 	bool m_followingLink = false;
 
 	NavPathFilter m_filter;
+	// Line of sight (CanSeeDestination) only asks about walls: no hazards, search radius or drop rules,
+	// which would turn an aura between you and a visible target into a "wall".
+	dtQueryFilter m_losFilter;
 	glm::vec3 m_extents = { 5, 10, 5 }; // note: X, Z, Y
 
 	mq::Signal<>::ScopedConnection m_navMeshConn;

@@ -12,6 +12,7 @@
 #include "plugin/NavigationPath.h"
 #include "plugin/PluginSettings.h"
 #include "plugin/Utilities.h"
+#include "plugin/Waypoints.h"
 
 #include <mq/base/String.h>
 #include <DetourNavMeshQuery.h>
@@ -73,12 +74,19 @@ const char* CwtnPluginName(const std::string& classCode)
 	return nullptr;
 }
 
-// ${CWTN.Paused} is assumed, not documented: unknown (no such TLO) counts as not paused.
-bool IsCwtnPaused()
+enum class CwtnPauseState { Running, Paused, Unknown };
+
+// ${CWTN.Paused} is assumed, not documented. Anything but TRUE/FALSE (no such TLO: "NULL") is unknown,
+// and then we don't touch the plugin: pausing and resuming it could un-pause a plugin the player paused.
+CwtnPauseState GetCwtnPauseState()
 {
 	char buffer[MAX_STRING] = "${CWTN.Paused}";
 	ParseMacroData(buffer, MAX_STRING);
-	return mq::ci_equals(buffer, "TRUE");
+	if (mq::ci_equals(buffer, "TRUE"))
+		return CwtnPauseState::Paused;
+	if (mq::ci_equals(buffer, "FALSE"))
+		return CwtnPauseState::Running;
+	return CwtnPauseState::Unknown;
 }
 
 std::string ReplaceClass(std::string text, const std::string& classCode)
@@ -453,6 +461,15 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 	const glm::vec3 meshPos = PlayerMeshPosition();
 	const float heightExtent = settings.hazard_height_extent;
 
+	// The rule names a place to go (a camp spot, the rest of the raid): try that first. If nothing near
+	// it is safe and reachable, fall through to the nearest safe spot around the hazard.
+	if (const HazardRule* rule = m_manager->GetRule(hazard.ruleId); rule && rule->returnTo.IsSet())
+	{
+		const HazardReturn ret = rule->returnTo;
+		if (PlanReturn(snapshot, hazardIndex, ret))
+			return true;
+	}
+
 	// Standoff: just outside the hard radius plus a random part of the soft band, so the spot differs
 	// every time (and isn't always the same exact distance). When soft breaches are evaded too, the spot
 	// has to be outside the soft radius, or we'd just move to another spot that triggers again.
@@ -547,7 +564,225 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 	}
 
 	m_lastFailedSpawnId = 0;
-	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId);
+	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength);
+}
+
+bool HazardMover::IsUnsafeSpot(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const
+{
+	auto& settings = nav::GetSettings();
+	if (snapshot.FindContaining(meshPos, settings.hazard_height_extent) >= 0)
+		return true;
+
+	// with soft evasion on, a spot in a soft ring would trigger the next move right away
+	bool breach = false;
+	return settings.hazard_evade_soft && FindHazardToEscape(snapshot, meshPos, &breach) >= 0;
+}
+
+bool HazardMover::ResolveReturnPoint(const HazardSnapshot& snapshot, const HazardReturn& ret,
+	glm::vec3& eqPos, bool* hasZ) const
+{
+	const float heightExtent = nav::GetSettings().hazard_height_extent;
+	PlayerClient* me = pControlledPlayer ? pControlledPlayer : pLocalPlayer;
+	*hasZ = true;
+
+	switch (ret.type)
+	{
+	case HazardReturnType::None:
+		return false;
+
+	case HazardReturnType::Loc:
+		eqPos = ret.eqPos;
+		*hasZ = ret.hasZ;
+		return true;
+
+	case HazardReturnType::Waypoint:
+	{
+		nav::Waypoint wp;
+		if (!nav::GetWaypoint(ret.name, wp))
+			return false;
+		eqPos = wp.location;
+		return true;
+	}
+
+	case HazardReturnType::Spawn:
+	{
+		// the nearest living spawn whose name contains the text (not you)
+		PlayerClient* best = nullptr;
+		float bestDist = FLT_MAX;
+		for (PlayerClient* pSpawn = pSpawnManager ? pSpawnManager->FirstSpawn : nullptr; pSpawn; pSpawn = pSpawn->GetNext())
+		{
+			if (pSpawn == pLocalPlayer || pSpawn == pControlledPlayer || GetSpawnType(pSpawn) == CORPSE)
+				continue;
+			if (mq::ci_find_substr(pSpawn->Name, ret.name) == -1 && mq::ci_find_substr(pSpawn->DisplayedName, ret.name) == -1)
+				continue;
+
+			float dist = me ? glm::distance(glm::vec2{ me->X, me->Y }, glm::vec2{ pSpawn->X, pSpawn->Y }) : 0.f;
+			if (dist < bestDist)
+			{
+				best = pSpawn;
+				bestDist = dist;
+			}
+		}
+		if (!best)
+			return false;
+		eqPos = { best->X, best->Y, best->FloorHeight };
+		return true;
+	}
+
+	case HazardReturnType::Group:
+	case HazardReturnType::Raid:
+	{
+		// The middle of the others: members standing in a hazard don't count (they're about to leave it).
+		std::vector<PlayerClient*> members;
+		auto addMember = [&](PlayerClient* pSpawn)
+		{
+			if (!pSpawn || pSpawn == pLocalPlayer || pSpawn == pControlledPlayer || GetSpawnType(pSpawn) == CORPSE)
+				return;
+			if (std::find(members.begin(), members.end(), pSpawn) != members.end())
+				return;
+			glm::vec3 memberMesh{ pSpawn->X, pSpawn->FloorHeight, pSpawn->Y };
+			if (snapshot.FindContaining(memberMesh, heightExtent) >= 0)
+				return;
+			members.push_back(pSpawn);
+		};
+
+		if (ret.type == HazardReturnType::Raid && pRaid)
+		{
+			for (int i = 0; i < MAX_RAID_SIZE; ++i)
+			{
+				if (pRaid->locations[i] && pRaid->raidMembers[i].Name[0])
+					addMember(GetSpawnByName(pRaid->raidMembers[i].Name));
+			}
+		}
+
+		// return=raid while not in a raid (or nobody else in it is here) uses the group
+		if (members.empty() && pLocalPC)
+		{
+			for (int i = 1; i < MAX_GROUP_SIZE; ++i)
+			{
+				if (CGroupMember* member = pLocalPC->GetGroupMember(i))
+					addMember(member->GetPlayer());
+			}
+		}
+
+		if (members.empty())
+			return false;
+
+		glm::vec3 sum{ 0.f };
+		for (PlayerClient* pSpawn : members)
+			sum += glm::vec3{ pSpawn->X, pSpawn->Y, pSpawn->FloorHeight };
+		eqPos = sum / static_cast<float>(members.size());
+		return true;
+	}
+	}
+
+	return false;
+}
+
+bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, const HazardReturn& ret)
+{
+	auto& settings = nav::GetSettings();
+	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
+	std::shared_ptr<dtNavMeshQuery> query = mesh ? mesh->GetNavMeshQuery() : nullptr;
+	if (!query)
+		return false;
+
+	const HazardEntry& hazard = snapshot.hazards[hazardIndex];
+	const glm::vec3 meshPos = PlayerMeshPosition();
+	const std::string where = HazardManager::ReturnToString(ret);
+
+	auto failOnce = [&](const char* why)
+	{
+		if (m_lastReturnFailedRuleId != hazard.ruleId)
+		{
+			SPDLOG_INFO("Hazard autonomy: can't use the return point {} for '{}' ({}), escaping to the nearest safe spot",
+				where, hazard.name, why);
+			m_lastReturnFailedRuleId = hazard.ruleId;
+		}
+		return false;
+	};
+
+	glm::vec3 point{ 0.f };
+	bool hasZ = true;
+	if (!ResolveReturnPoint(snapshot, ret, point, &hasZ))
+	{
+		return failOnce(ret.type == HazardReturnType::Waypoint ? "no such waypoint"
+			: ret.type == HazardReturnType::Spawn ? "no such spawn" : "nobody else is here and out of hazards");
+	}
+
+	// Without a height, look near your own floor, generously: the point can be on a ramp or a step.
+	const float probeHeight = hasZ ? point.z : meshPos.y;
+	const float verticalExtent = hasZ ? settings.hazard_height_extent : std::max(settings.hazard_height_extent, 50.f);
+	const float extents[3] = { 2.f, verticalExtent, 2.f };
+	dtQueryFilter filter; // projection only
+
+	// the point itself first, then varied spots around it
+	const int count = settings.hazard_candidate_count;
+	const float spread = settings.hazard_return_radius;
+
+	m_lastCandidates.clear();
+	Candidate best;
+	bool found = false;
+
+	for (int i = 0; i < count; ++i)
+	{
+		glm::vec2 p2{ point.x, point.y };
+		if (i > 0 && spread > 0.f)
+		{
+			// uniform over the disc
+			float angle = Random01() * hazard::kTwoPi;
+			float radius = spread * std::sqrt(Random01());
+			p2 += hazard::DirectionFromAngle(angle) * radius;
+		}
+		else if (i > 0)
+		{
+			break; // no spread: only the point itself
+		}
+
+		float probe[3] = { p2.x, probeHeight, p2.y };
+		float nearest[3];
+		dtPolyRef ref = 0;
+		query->findNearestPoly(probe, extents, &filter, &ref, nearest);
+		if (!ref || glm::distance(glm::vec2{ nearest[0], nearest[2] }, p2) > 2.f)
+			continue;
+
+		glm::vec3 candidateMesh{ nearest[0], nearest[1], nearest[2] };
+		if (IsUnsafeSpot(snapshot, candidateMesh))
+			continue;
+
+		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
+		float length = g_mq2Nav->GetNavigationPathLength(
+			fmt::format("locxyz {:.2f} {:.2f} {:.2f}", eqPos.x, eqPos.y, eqPos.z));
+		if (length < 0.f)
+			continue;
+
+		// The user picked the place, so stay close to it: distance from the point counts more than the
+		// path length, which mostly breaks ties.
+		float fromPoint = glm::distance(glm::vec2{ eqPos.x, eqPos.y }, glm::vec2{ point.x, point.y });
+
+		Candidate c;
+		c.eqPos = eqPos;
+		c.pathLength = length;
+		c.score = 2.f * fromPoint + 0.1f * length
+			+ settings.hazard_candidate_random_weight * spread * Random01()
+			- AnchorBonus(eqPos)
+			- SeekBonus(snapshot, candidateMesh);
+		m_lastCandidates.push_back(c);
+
+		if (!found || c.score < best.score)
+		{
+			best = c;
+			found = true;
+		}
+	}
+
+	if (!found)
+		return failOnce("no safe, reachable spot near it");
+
+	m_lastReturnFailedRuleId = 0;
+	m_lastFailedSpawnId = 0;
+	SPDLOG_DEBUG("Hazard autonomy: returning to {} ({:.1f} away by path)", where, best.pathLength);
+	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength);
 }
 
 int HazardMover::FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const
@@ -705,7 +940,7 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 	}
 
 	m_lastSeekFailedSpawnId = 0;
-	return BeginMove(best.eqPos, zone.name, true, zone.ruleId);
+	return BeginMove(best.eqPos, zone.name, true, zone.ruleId, best.pathLength);
 }
 
 float HazardMover::AnchorBonus(const glm::vec3& candidateEQ)
@@ -764,7 +999,7 @@ void HazardMover::ClearAnchor(int anchorId)
 		[anchorId](const Anchor& a) { return a.id == anchorId; }), m_anchors.end());
 }
 
-bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId)
+bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength)
 {
 	// remember the command that was running, unless it's already one of ours
 	if (g_mq2Nav->IsActive())
@@ -820,7 +1055,10 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 	}
 
 	m_state = State::Moving;
-	m_moveDeadline = clock::now() + std::chrono::milliseconds(nav::GetSettings().hazard_move_timeout_ms);
+	// the timeout plus time for the walk itself (at a slow 10 units/s), so a distant return point
+	// isn't abandoned halfway
+	m_moveDeadline = clock::now() + std::chrono::milliseconds(nav::GetSettings().hazard_move_timeout_ms)
+		+ std::chrono::milliseconds(static_cast<int>(std::max(0.f, pathLength) * 100.f));
 
 	// a replan continues the same hazard move: Started/Finished stay balanced
 	if (!m_moveActive)
@@ -883,8 +1121,10 @@ void HazardMover::FinishMove(NavEndReason reason)
 		break;
 
 	case NavEndReason::Canceled:
-		// the player stopped us: back off for a while and forget the old command
-		m_suppressedUntil = clock::now() + std::chrono::milliseconds(nav::GetSettings().hazard_stop_suppress_ms);
+		// the player stopped us: back off for a while and forget the old command. Keep a longer back-off
+		// already running (a movement key press that paused the move sets its own).
+		m_suppressedUntil = std::max(m_suppressedUntil,
+			clock::now() + std::chrono::milliseconds(nav::GetSettings().hazard_stop_suppress_ms));
 		m_resume.reset();
 		break;
 
@@ -959,13 +1199,31 @@ void HazardMover::RunStartCommands()
 		std::string classCode = code ? code : "";
 		std::transform(classCode.begin(), classCode.end(), classCode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-		// leave it alone if the player already paused it (we'd un-pause it afterwards otherwise)
+		// Only pause it when we know it's running: if the player already paused it (or we can't tell),
+		// resuming it afterwards would un-pause it behind their back.
 		const char* pluginName = CwtnPluginName(classCode);
-		if (pluginName && IsPluginLoaded(pluginName) && !IsCwtnPaused())
+		if (pluginName && IsPluginLoaded(pluginName))
 		{
-			m_cwtnClass = classCode;
-			RunCommandList(ReplaceClass(settings.hazard_cwtn_pause_command, classCode));
-			m_pausedCwtn = true;
+			switch (GetCwtnPauseState())
+			{
+			case CwtnPauseState::Running:
+				m_cwtnClass = classCode;
+				RunCommandList(ReplaceClass(settings.hazard_cwtn_pause_command, classCode));
+				m_pausedCwtn = true;
+				break;
+
+			case CwtnPauseState::Unknown:
+				if (!m_warnedCwtnUnknown)
+				{
+					SPDLOG_WARN("Hazard autonomy: can't tell whether {} is paused (${{CWTN.Paused}} isn't TRUE/FALSE), so it isn't paused during hazard moves",
+						pluginName);
+					m_warnedCwtnUnknown = true;
+				}
+				break;
+
+			case CwtnPauseState::Paused:
+				break;
+			}
 		}
 	}
 
@@ -1012,6 +1270,9 @@ void HazardMover::DebugUI()
 		changed |= ImGui::DragInt("Escape points to consider", &settings.hazard_candidate_count, 0.2f, 4, 64);
 		changed |= ImGui::DragFloat("Randomness", &settings.hazard_candidate_random_weight, 0.01f, 0.f, 2.f, "%.2f");
 		changed |= ImGui::DragFloat("Prefer distance from other hazards", &settings.hazard_other_hazard_weight, 0.05f, 0.f, 5.f, "%.2f");
+		changed |= ImGui::DragFloat("Spread around return points", &settings.hazard_return_radius, 0.5f, 0.f, 100.f, "%.1f");
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Rules with return= escape to a safe spot within this distance of their return point.");
 		changed |= ImGui::DragInt("Back off after /nav stop (ms)", &settings.hazard_stop_suppress_ms, 10.f, 0, 30000);
 		changed |= ImGui::DragInt("Back off after manual movement (ms)", &settings.hazard_manual_input_suppress_ms, 10.f, 0, 30000);
 		ImGui::Separator();

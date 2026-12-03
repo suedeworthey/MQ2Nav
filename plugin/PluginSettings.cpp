@@ -119,6 +119,7 @@ void LoadSettings(bool showMessage/* = true*/)
 	settings.hazard_seek_default_radius = std::max(1.f, LoadNumberSetting("HazardSeekDefaultRadius", defaults.hazard_seek_default_radius));
 	settings.hazard_seek_grace_ms = std::max(0, LoadNumberSetting("HazardSeekGraceMs", defaults.hazard_seek_grace_ms));
 	settings.hazard_anchor_weight = std::max(0.f, LoadNumberSetting("HazardAnchorWeight", defaults.hazard_anchor_weight));
+	settings.hazard_return_radius = std::max(0.f, LoadNumberSetting("HazardReturnRadius", defaults.hazard_return_radius));
 	settings.hazard_soft_cost_mult = std::max(1.f, LoadNumberSetting("HazardSoftCostMult", defaults.hazard_soft_cost_mult));
 	settings.hazard_boundary_cost_mult = std::max(1.f, LoadNumberSetting("HazardBoundaryCostMult", defaults.hazard_boundary_cost_mult));
 	settings.hazard_inside_cost_mult = std::max(1.f, LoadNumberSetting("HazardInsideCostMult", defaults.hazard_inside_cost_mult));
@@ -215,6 +216,7 @@ void SaveSettings(bool showMessage/* = true*/)
 	SaveNumberSetting("HazardSeekDefaultRadius", g_settings.hazard_seek_default_radius);
 	SaveNumberSetting("HazardSeekGraceMs", g_settings.hazard_seek_grace_ms);
 	SaveNumberSetting("HazardAnchorWeight", g_settings.hazard_anchor_weight);
+	SaveNumberSetting("HazardReturnRadius", g_settings.hazard_return_radius);
 	SaveNumberSetting("HazardSoftCostMult", g_settings.hazard_soft_cost_mult);
 	SaveNumberSetting("HazardBoundaryCostMult", g_settings.hazard_boundary_cost_mult);
 	SaveNumberSetting("HazardInsideCostMult", g_settings.hazard_inside_cost_mult);

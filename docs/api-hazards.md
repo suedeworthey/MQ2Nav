@@ -38,7 +38,7 @@ PLUGIN_API void OnUnloadPlugin(const char* name)
 
 | Method | Description |
 |---|---|
-| `int AddHazardRule(std::string_view spec, bool persist)` | Adds a rule. `spec` takes the same arguments as `/nav avoid add`, e.g. `"\"a swirling void\" type=untargetable hard=15 soft=25"`; start it with `seek ` for a seek rule (`"seek \"Ritual Circle\" radius=12"`). `persist=false` keeps it out of the INI (gone on zone change or unload). Returns the rule id, or -1 if the spec is invalid. |
+| `int AddHazardRule(std::string_view spec, bool persist)` | Adds a rule. `spec` takes the same arguments as `/nav avoid add`, e.g. `"\"a swirling void\" type=untargetable hard=15 soft=25"`; start it with `seek ` for a seek rule (`"seek \"Ritual Circle\" radius=12"`). Avoid rules can carry a return point, e.g. `"\"Ritual Circle\" hard=12 return=raid"`. `persist=false` keeps it out of the INI (gone on zone change or unload). Returns the rule id, or -1 if the spec is invalid. |
 | `bool RemoveHazardRule(int ruleId)` | Removes a rule. |
 | `void ClearHazardRules()` | Removes the non-persisted rules added through the API. The user's own rules stay. |
 | `int GetHazardRuleCount()` | Rules in the current zone. |
@@ -71,6 +71,12 @@ Around these you'll also see the usual `NavCanceled` for an interrupted command,
 ## NavFailed mid-path
 
 `NavFailed` used to mean "failed to start". It is now also sent when a hazard moves into the way of an active path and no route around it exists; navigation stops and the character stands still.
+
+In that case the command first ends like any stopped command, with `NavCanceled`, and `NavFailed` follows once MQ2Nav has finished tearing it down. So:
+
+* Code that waits for `NavCanceled` or `NavDestinationReached` after `NavStarted` sees the command end.
+* A `NavFailed` handler may start a new command (for example retry with `noavoid`); nothing cancels it afterwards.
+* The command state passed with `NavFailed` describes the failed command, even if a `NavCanceled` handler already started another one.
 
 ## Data layout note
 

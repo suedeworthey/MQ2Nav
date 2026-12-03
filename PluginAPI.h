@@ -105,6 +105,7 @@ enum class NavObserverEvent
 	NavCanceled,                 // when navigation is canceled, either by starting a new command or by /nav stop
 	NavDestinationReached,       // when navigation reaches its destination.
 	NavFailed,                   // navigation command failed to start, or was stopped because a hazard blocks the path
+	                             // (then NavCanceled comes first, and NavFailed after the command is torn down)
 
 	// Hazard autonomy (/nav hazard on). Nav is moving the character out of a hazard on its own; the
 	// command state's tag is "hazard". Plugins that steer the character (stick, follow, pulling,

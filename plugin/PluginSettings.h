@@ -88,6 +88,9 @@ struct SettingsData
 	// anchor bonus: escape spots within an anchor (e.g. an emergency heal target's range) win over others
 	float hazard_anchor_weight = 1000.f;
 
+	// return points (return=): autonomy picks a safe spot within this distance of the point
+	float hazard_return_radius = 10.f;
+
 	// path cost multipliers (all >= 1). soft: graded penalty inside the soft ring.
 	// boundary: polygons that touch a hard radius. inside: the hazard you're standing in while leaving it.
 	float hazard_soft_cost_mult = 6.f;

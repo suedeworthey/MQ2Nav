@@ -1438,13 +1438,20 @@ bool MQ2NavigationPlugin::StopIfHazardBlocked()
 	// a hazard moved into the way and there's no route around it: stand still and report failure
 	SPDLOG_WARN("Navigation stopped: {}", m_activePath->GetHazardBlockReason());
 
-	UpdateCommandState(m_currentCommandState.get(), *m_activePath->GetDestinationInfo());
-	s_navAPIImpl->DispatchObserverEvent(nav::NavObserverEvent::NavFailed, m_currentCommandState.get());
+	// Keep the destination alive: the command state's strings point into it.
+	std::shared_ptr<DestinationInfo> info = m_activePath->GetDestinationInfo();
+	UpdateCommandState(m_currentCommandState.get(), *info);
+	nav::NavCommandState failedState = *m_currentCommandState;
 
+	// Tear down first. m_isActive is still set, so ResetPath sends NavCanceled: observers that track a
+	// started command until NavCanceled/NavDestinationReached see it end, as for any stopped command.
 	TrueMoveOff(APPLY_TO_ALL);
-	m_isActive = false;
 	m_endReason = NavEndReason::Failed;
 	ResetPath();
+
+	// Then report why. Sent last, so a handler may start a new command (e.g. retry with noavoid)
+	// without the teardown cancelling it.
+	s_navAPIImpl->DispatchObserverEvent(nav::NavObserverEvent::NavFailed, &failedState);
 	return true;
 }
 

@@ -193,7 +193,7 @@ bool NavigationPath::CanSeeDestination() const
 		std::get<dtPolyRef>(curr),
 		glm::value_ptr(std::get<glm::vec3>(curr)),
 		glm::value_ptr(std::get<glm::vec3>(last)),
-		&m_filter,
+		&m_losFilter,
 		0,
 		&hit);
 
@@ -211,9 +211,13 @@ void NavigationPath::SetNavMesh(const std::shared_ptr<dtNavMesh>& navMesh,
 	m_filter = NavPathFilter{};
 	m_filter.setIncludeFlags(+PolyFlags::All);
 	m_filter.setExcludeFlags(+PolyFlags::Disabled);
+	m_losFilter = dtQueryFilter{};
+	m_losFilter.setIncludeFlags(+PolyFlags::All);
+	m_losFilter.setExcludeFlags(+PolyFlags::Disabled);
 	if (auto* mesh = g_mq2Nav->Get<NavMesh>())
 	{
 		mesh->FillFilterAreaCosts(m_filter);
+		mesh->FillFilterAreaCosts(m_losFilter);
 	}
 
 	if (updatePath && m_navMesh)
@@ -396,7 +400,7 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 	// leave them, while every other hazard stays a hard constraint.
 	std::shared_ptr<const HazardSnapshot> hazards;
 	if (!m_destinationInfo || m_destinationInfo->avoidHazards)
-		hazards = GetHazardSnapshot();
+		hazards = GetPathingHazardSnapshot();
 	m_hazardVersion = GetHazardVersion();
 
 	const float heightExtent = settings.hazard_height_extent;
