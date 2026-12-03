@@ -22,6 +22,7 @@ The hazard methods were added after the original interface. Calling one on an MQ
 ```cpp
 bool hazardsSupported = nav::NavSupportsAPIVersion(2);  // rules, autonomy, IsHazardMoveActive
 bool anchorsSupported = nav::NavSupportsAPIVersion(3);  // RequestHazardAnchor / ClearHazardAnchor
+bool luresSupported = nav::NavSupportsAPIVersion(4);    // StartLure / StopLure / IsLureActive
 ```
 
 `NavSupportsAPIVersion` calls the `GetNavAPIVersion` export. The interface pointer dies with MQ2Nav, so clear it when MQ2Nav unloads and re-check after it loads again:
@@ -49,6 +50,8 @@ PLUGIN_API void OnUnloadPlugin(const char* name)
 | `bool IsHazardMoveActive()` | MQ2Nav is moving the character out of a hazard (or into a seek zone) right now. |
 | `int RequestHazardAnchor(uint32_t spawnId, float radius, uint32_t ttlMs)` | *(v3)* Prefer autonomous escape spots within `radius` of a spawn for `ttlMs`. Hazards still win. Calling again for the same spawn refreshes it. Returns an anchor id. MQ2Heals uses this to stay in range of an emergency heal target. |
 | `void ClearHazardAnchor(int anchorId)` | *(v3)* Remove an anchor before it expires. |
+| `bool StartLure(std::string_view spec)` | *(v4)* Start a [lure](lure.md): `spec` takes the same arguments as `/nav lure`, e.g. `"\"mob_spawn\" into \"trap aura\" keep=30 return=raid"`. Replaces a running lure. Returns false if the spec is invalid or hazard pathing is off. |
+| `void StopLure()`, `bool IsLureActive()` | *(v4)* Stop the running lure; is one running (waiting for the mob, or leading it)? |
 
 ## Staying out of the way during autonomous moves
 
@@ -67,6 +70,8 @@ Or register an observer (`RegisterNavObserver`) and handle the events:
 | `NavObserverEvent::HazardMoveFinished` | The move ended for any reason: arrived, canceled, failed, timed out, or replaced by another command. Exactly one follows each Started (a replan mid-move doesn't send another Started). Sent from MQ2Nav's pulse, so you may issue nav commands in the handler. |
 
 Around these you'll also see the usual `NavCanceled` for an interrupted command, `NavStarted` / `NavDestinationReached` with `tag == "hazard"`, and `NavStarted` again when the interrupted command resumes.
+
+A [lure](lure.md) is one long hazard move: `HazardMoveStarted` when it starts leading the mob, `HazardMoveFinished` when it's over (including the walk to its return point). In between it issues many short `tag == "hazard"` navigation commands as it repositions, and stands still at times.
 
 ## NavFailed mid-path
 

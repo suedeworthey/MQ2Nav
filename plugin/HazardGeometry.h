@@ -172,6 +172,39 @@ inline bool PointInPolygon(const glm::vec2& p, const std::vector<glm::vec2>& pol
 	return inside;
 }
 
+// Do two polygons share any area (a vertex of one inside the other, or crossing edges)?
+inline bool PolygonsOverlap(const std::vector<glm::vec2>& a, const std::vector<glm::vec2>& b)
+{
+	if (a.empty() || b.empty())
+		return false;
+	for (const glm::vec2& v : a)
+	{
+		if (b.size() >= 3 && PointInPolygon(v, b))
+			return true;
+	}
+	for (const glm::vec2& v : b)
+	{
+		if (a.size() >= 3 && PointInPolygon(v, a))
+			return true;
+	}
+	for (size_t i = 0, j = a.size() - 1; i < a.size(); j = i++)
+	{
+		for (size_t k = 0, l = b.size() - 1; k < b.size(); l = k++)
+		{
+			if (SegmentsIntersect(a[j], a[i], b[l], b[k]))
+				return true;
+		}
+	}
+	return false;
+}
+
+// Rotate a 2D direction by angle radians, in the same sense as DirectionFromAngle (clockwise on the map).
+inline glm::vec2 RotateDirection(const glm::vec2& d, float angle)
+{
+	float s = std::sin(angle), c = std::cos(angle);
+	return { d.x * c + d.y * s, -d.x * s + d.y * c };
+}
+
 // Minimum distance from p to the polygon (0 if p is inside).
 inline float DistancePointPolygon(const glm::vec2& p, const std::vector<glm::vec2>& poly)
 {

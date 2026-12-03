@@ -455,6 +455,33 @@ public:
 			m_plugin->Get<HazardManager>()->ClearAnchor(anchorId);
 	}
 
+	virtual bool StartLure(std::string_view spec) override
+	{
+		if (!m_plugin->IsInitialized())
+			return false;
+
+		auto* hazards = m_plugin->Get<HazardManager>();
+		HazardLureSpec lure;
+		std::string error;
+		if (!hazards->ParseLure(spec, lure, error))
+		{
+			SPDLOG_ERROR("StartLure: {}", error);
+			return false;
+		}
+		return hazards->StartLure(lure);
+	}
+
+	virtual void StopLure() override
+	{
+		if (m_plugin->IsInitialized())
+			m_plugin->Get<HazardManager>()->StopLure();
+	}
+
+	virtual bool IsLureActive() override
+	{
+		return m_plugin->IsInitialized() && m_plugin->Get<HazardManager>()->IsLureActive();
+	}
+
 	//============================================================================
 
 	void DispatchObserverEvent(nav::NavObserverEvent event, nav::NavCommandState* state)
@@ -1007,7 +1034,8 @@ void MQ2NavigationPlugin::Command_Navigate(std::string_view line)
 
 	// parse /nav avoid ... and /nav hazard ...
 	if (!_stricmp(buffer, "avoid") || !_stricmp(buffer, "seek") || !_stricmp(buffer, "hazard") || !_stricmp(buffer, "hazards")
-		|| !_stricmp(buffer, "trigger") || !_stricmp(buffer, "triggers"))
+		|| !_stricmp(buffer, "trigger") || !_stricmp(buffer, "triggers") || !_stricmp(buffer, "room") || !_stricmp(buffer, "rooms")
+		|| !_stricmp(buffer, "lure"))
 	{
 		Get<HazardManager>()->HandleCommand(mutableLine);
 		return;

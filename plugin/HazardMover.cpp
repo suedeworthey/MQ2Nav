@@ -121,6 +121,8 @@ void HazardMover::Initialize()
 
 void HazardMover::Shutdown()
 {
+	m_lure = LureState{};
+
 	if (m_moveActive)
 	{
 		// observers are promised one Finished per Started, also when MQ2Nav unloads mid-move
@@ -139,7 +141,11 @@ void HazardMover::Shutdown()
 
 void HazardMover::OnBeginZone()
 {
-	// the move (if any) was already ended by the plugin's zone reset; drop everything else
+	// the move (if any) was already ended by the plugin's zone reset; drop everything else. The lure's
+	// transient rules go with the zone's rules.
+	if (IsLureActive())
+		SPDLOG_INFO("Lure: stopped (zoning)");
+	m_lure = LureState{};
 	m_resume.reset();
 	m_resumePending = false;
 	m_state = State::Idle;
@@ -157,12 +163,18 @@ void HazardMover::SetEnabled(bool enabled)
 
 	// OnPulse stops watching the move once autonomy is off, so end it now: otherwise a move whose
 	// path ends without a reset would leave IsHazardMoveActive() (and the paused macro/CWTN) stuck.
-	if (m_moveActive && !m_finishPending)
+	// A lure isn't part of autonomy and keeps going.
+	if (m_moveActive && !m_finishPending && !IsLureActive())
 		AbortMove(NavEndReason::Canceled);
 }
 
 const char* HazardMover::GetStateName() const
 {
+	if (m_lure.phase == LurePhase::Waiting)
+		return "lure: waiting";
+	if (m_lure.phase == LurePhase::Luring)
+		return "luring";
+
 	switch (m_state)
 	{
 	case State::Idle: return "idle";
@@ -219,7 +231,8 @@ void HazardMover::OnPulse()
 	if (m_finishPending)
 	{
 		m_finishPending = false;
-		FinishMove(m_finishReason);
+		if (!HandleLureMoveEnded(m_finishReason))
+			FinishMove(m_finishReason);
 	}
 
 	if (m_resumePending)
@@ -229,7 +242,18 @@ void HazardMover::OnPulse()
 		return;
 	}
 
-	if (!m_enabled || !nav::ValidIngame(true) || gZoning)
+	// A lure runs whether or not autonomy is on. While it waits for the mob, getting out of hazards works
+	// as with autonomy on (the aura may spawn on you); once it leads the mob, it does all the moving.
+	if (IsLureActive())
+	{
+		if (nav::ValidIngame(true) && !gZoning)
+			LurePulse(GetHazardSnapshot());
+		if (m_lure.phase == LurePhase::Luring)
+			return;
+	}
+	const bool lureWaiting = m_lure.phase == LurePhase::Waiting;
+
+	if ((!m_enabled && !lureWaiting) || !nav::ValidIngame(true) || gZoning)
 		return;
 
 	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
@@ -287,7 +311,8 @@ void HazardMover::OnPulse()
 		// Then getting into a seek zone, after being outside it for the grace period. Never while another
 		// navigation command is running: the player (or a plugin) going somewhere wins over seeking,
 		// otherwise the two would keep interrupting each other.
-		int seekIndex = g_mq2Nav->IsActive() ? -1 : FindSeekTarget(*snapshot, meshPos);
+		// (seek zones are autonomy only, not for a lure that's waiting with autonomy off)
+		int seekIndex = !m_enabled || g_mq2Nav->IsActive() ? -1 : FindSeekTarget(*snapshot, meshPos);
 		if (seekIndex < 0)
 		{
 			m_seekUnsatisfied = false;
@@ -486,6 +511,7 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 
 	dtQueryFilter filter; // projection only
 	const float extents[3] = { 2.f, heightExtent, 2.f };
+	const auto boundary = m_manager->GetMoveBoundary();
 
 	m_lastCandidates.clear();
 	Candidate best;
@@ -496,6 +522,8 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 		float angle = angleJitter + hazard::kTwoPi * i / count;
 		float radius = baseRadius + margin + band * Random01();
 		glm::vec2 p2 = hazard.shape.center + hazard::DirectionFromAngle(angle) * radius;
+		if (!InsideBoundary(boundary.get(), p2))
+			continue; // outside the room
 
 		// project onto the mesh near our own floor
 		float probe[3] = { p2.x, meshPos.y, p2.y };
@@ -514,8 +542,7 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 			continue; // projection pulled it back into the soft band
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
-		float length = g_mq2Nav->GetNavigationPathLength(
-			fmt::format("locxyz {:.2f} {:.2f} {:.2f}", eqPos.x, eqPos.y, eqPos.z));
+		float length = PathLengthTo(eqPos);
 		if (length < 0.f)
 			continue;
 
@@ -682,23 +709,30 @@ bool HazardMover::ResolveReturnPoint(const HazardSnapshot& snapshot, const Hazar
 
 bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, const HazardReturn& ret)
 {
+	const HazardEntry& hazard = snapshot.hazards[hazardIndex];
+	return PlanReturnTo(snapshot, ret, hazard.name, hazard.ruleId, hazard.ruleId, "escaping to the nearest safe spot");
+}
+
+bool HazardMover::PlanReturnTo(const HazardSnapshot& snapshot, const HazardReturn& ret, const std::string& label,
+	int ruleId, int failKey, const char* fallback, bool* resolved)
+{
 	auto& settings = nav::GetSettings();
 	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
 	std::shared_ptr<dtNavMeshQuery> query = mesh ? mesh->GetNavMeshQuery() : nullptr;
+	if (resolved)
+		*resolved = false;
 	if (!query)
 		return false;
 
-	const HazardEntry& hazard = snapshot.hazards[hazardIndex];
 	const glm::vec3 meshPos = PlayerMeshPosition();
 	const std::string where = HazardManager::ReturnToString(ret);
 
 	auto failOnce = [&](const char* why)
 	{
-		if (m_lastReturnFailedRuleId != hazard.ruleId)
+		if (m_lastReturnFailedRuleId != failKey)
 		{
-			SPDLOG_INFO("Hazard autonomy: can't use the return point {} for '{}' ({}), escaping to the nearest safe spot",
-				where, hazard.name, why);
-			m_lastReturnFailedRuleId = hazard.ruleId;
+			SPDLOG_INFO("Hazard autonomy: can't use the return point {} for '{}' ({}), {}", where, label, why, fallback);
+			m_lastReturnFailedRuleId = failKey;
 		}
 		return false;
 	};
@@ -710,6 +744,8 @@ bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, co
 		return failOnce(ret.type == HazardReturnType::Waypoint ? "no such waypoint"
 			: ret.type == HazardReturnType::Spawn ? "no such spawn" : "nobody else is here and out of hazards");
 	}
+	if (resolved)
+		*resolved = true;
 
 	// Without a height, look near your own floor, generously: the point can be on a ramp or a step.
 	const float probeHeight = hasZ ? point.z : meshPos.y;
@@ -720,6 +756,7 @@ bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, co
 	// the point itself first, then varied spots around it
 	const int count = settings.hazard_candidate_count;
 	const float spread = settings.hazard_return_radius;
+	const auto boundary = m_manager->GetMoveBoundary();
 
 	m_lastCandidates.clear();
 	Candidate best;
@@ -739,6 +776,8 @@ bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, co
 		{
 			break; // no spread: only the point itself
 		}
+		if (!InsideBoundary(boundary.get(), p2))
+			continue; // outside the room
 
 		float probe[3] = { p2.x, probeHeight, p2.y };
 		float nearest[3];
@@ -752,8 +791,7 @@ bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, co
 			continue;
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
-		float length = g_mq2Nav->GetNavigationPathLength(
-			fmt::format("locxyz {:.2f} {:.2f} {:.2f}", eqPos.x, eqPos.y, eqPos.z));
+		float length = PathLengthTo(eqPos);
 		if (length < 0.f)
 			continue;
 
@@ -783,7 +821,22 @@ bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, co
 	m_lastReturnFailedRuleId = 0;
 	m_lastFailedSpawnId = 0;
 	SPDLOG_DEBUG("Hazard autonomy: returning to {} ({:.1f} away by path)", where, best.pathLength);
-	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength);
+	return BeginMove(best.eqPos, label, false, ruleId, best.pathLength);
+}
+
+float HazardMover::PathLengthTo(const glm::vec3& eqPos) const
+{
+	auto dest = g_mq2Nav->ParseDestination(fmt::format("locxyz {:.2f} {:.2f} {:.2f}", eqPos.x, eqPos.y, eqPos.z),
+		spdlog::level::off);
+	if (!dest || !dest->valid)
+		return -1.f;
+	dest->boundary = m_manager->GetMoveBoundary();
+	return g_mq2Nav->GetNavigationPathLength(dest);
+}
+
+bool HazardMover::InsideBoundary(const std::vector<glm::vec2>* boundary, const glm::vec2& eqXY)
+{
+	return !boundary || boundary->size() < 3 || hazard::PointInPolygon(eqXY, *boundary);
 }
 
 int HazardMover::FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const
@@ -873,6 +926,7 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 
 	dtQueryFilter filter;
 	const float extents[3] = { 2.f, heightExtent, 2.f };
+	const auto boundary = m_manager->GetMoveBoundary();
 
 	m_lastCandidates.clear();
 	Candidate best;
@@ -886,6 +940,8 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 			: zone.shape.ArcMidAngle() + (2.f * Random01() - 1.f) * zone.shape.arcHalfWidth * 0.8f;
 		float radius = inner + (outer - inner) * (0.25f + 0.5f * Random01());
 		glm::vec2 p2 = zone.shape.center + hazard::DirectionFromAngle(angle) * radius;
+		if (!InsideBoundary(boundary.get(), p2))
+			continue; // outside the room
 
 		float probe[3] = { p2.x, zone.height, p2.y };
 		float nearest[3];
@@ -906,8 +962,7 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 		}
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
-		float length = g_mq2Nav->GetNavigationPathLength(
-			fmt::format("locxyz {:.2f} {:.2f} {:.2f}", eqPos.x, eqPos.y, eqPos.z));
+		float length = PathLengthTo(eqPos);
 		if (length < 0.f)
 			continue;
 
@@ -1000,7 +1055,8 @@ void HazardMover::ClearAnchor(int anchorId)
 		[anchorId](const Anchor& a) { return a.id == anchorId; }), m_anchors.end());
 }
 
-bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength)
+bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength,
+	const char* verbOverride, bool quiet)
 {
 	// remember the command that was running, unless it's already one of ours
 	if (g_mq2Nav->IsActive())
@@ -1023,11 +1079,14 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 
 	auto dest = g_mq2Nav->ParseDestination(
 		fmt::format("locxyz {:.2f} {:.2f} {:.2f} | tag={}", eqTarget.x, eqTarget.y, eqTarget.z, kHazardTag),
-		spdlog::level::info);
+		quiet ? spdlog::level::warn : spdlog::level::info);
 	if (!dest || !dest->valid)
 		return false;
 
-	const char* verb = seek ? "moving into" : "moving out of";
+	// autonomous moves stay in the room
+	dest->boundary = m_manager->GetMoveBoundary();
+
+	const char* verb = verbOverride ? verbOverride : seek ? "moving into" : "moving out of";
 	dest->command = fmt::format("hazard: {} '{}'", verb, hazardName);
 
 	// set before starting so the NavigationEnded for whatever we replace isn't mistaken for ours
@@ -1045,12 +1104,15 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 	if (!started)
 	{
 		m_moveDest.reset();
-		if (m_moveActive)
+		if (m_moveActive && !IsLureActive()) // a lure keeps its move open and tries again
 			FinishMove(NavEndReason::Failed);
-		else if (m_resume)
+		else if (!m_moveActive && m_resume)
 			m_resumePending = true; // we replaced the user's command; put it back
 
-		SPDLOG_WARN("Hazard autonomy: couldn't start {} '{}'", verb, hazardName);
+		if (quiet)
+			SPDLOG_DEBUG("Hazard autonomy: couldn't start {} '{}'", verb, hazardName);
+		else
+			SPDLOG_WARN("Hazard autonomy: couldn't start {} '{}'", verb, hazardName);
 		m_state = State::Idle;
 		return false;
 	}
@@ -1172,6 +1234,12 @@ void HazardMover::TryResume()
 void HazardMover::OnMovementKey()
 {
 	// the player is steering: don't fight them
+	if (IsLureActive())
+	{
+		StopLure("you moved");
+		return;
+	}
+
 	auto delay = std::chrono::milliseconds(nav::GetSettings().hazard_manual_input_suppress_ms);
 	m_suppressedUntil = std::max(m_suppressedUntil, clock::now() + delay);
 
@@ -1262,6 +1330,14 @@ void HazardMover::DebugUI()
 		m_manager->SetAutonomy(enabled);
 
 	ImGui::LabelText("Mover", "%s%s", GetStateName(), m_moveActive ? fmt::format(" ({})", m_moveHazardName).c_str() : "");
+
+	if (IsLureActive())
+	{
+		ImGui::LabelText("Lure", "%s \"%s\" into \"%s\"", m_lure.phase == LurePhase::Waiting ? "waiting for" : "luring",
+			m_lure.spec.mob.c_str(), m_lure.spec.aura.c_str());
+		if (ImGui::SmallButton("Stop lure"))
+			StopLure("stopped from the panel");
+	}
 
 	if (ImGui::TreeNode("Autonomy tuning"))
 	{

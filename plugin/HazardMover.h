@@ -13,15 +13,14 @@
 #include <mq/base/Signal.h>
 #include <glm/glm.hpp>
 
+#include "plugin/HazardManager.h"   // HazardLureSpec
+
 #include <chrono>
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
-
-class HazardManager;
-struct HazardSnapshot;
-struct HazardReturn;
 
 class HazardMover
 {
@@ -44,11 +43,52 @@ public:
 	int RequestAnchor(uint32_t spawnId, float radius, uint32_t ttlMs);
 	void ClearAnchor(int anchorId);
 
+	// /nav lure (see HazardLure.cpp). Runs whether or not autonomy is on; replaces a running lure.
+	bool StartLure(const HazardLureSpec& spec);
+	void StopLure(const char* why);
+	bool IsLureActive() const { return m_lure.phase != LurePhase::None; }
+	void PrintLureStatus() const;
+
 	const char* GetStateName() const;
 	void DebugUI();
 
 private:
 	enum class State { Idle, Pending, Moving };
+
+	enum class LurePhase
+	{
+		None,
+		Waiting,    // for the mob and the aura to show up
+		Luring,     // positioning so the mob's straight line to us crosses the aura
+	};
+
+	struct LureState
+	{
+		HazardLureSpec spec;
+		LurePhase phase = LurePhase::None;
+		std::chrono::steady_clock::time_point started;
+		std::chrono::steady_clock::time_point luringSince;
+
+		int auraRuleId = 0;
+		bool auraRuleOwned = false;   // a transient rule we added for the aura
+		int mobRuleId = 0;            // transient avoid rule around the mob (always ours)
+		uint32_t auraSpawnId = 0;
+		uint32_t mobSpawnId = 0;
+
+		// mobs that were already up when the lure started count once they come for us
+		struct Approach { float dist; std::chrono::steady_clock::time_point at; };
+		std::unordered_map<uint32_t, Approach> approach;
+
+		// "the mob stopped in the aura"
+		glm::vec2 lastMobPos{ 0.f };
+		std::chrono::steady_clock::time_point mobStillSince;
+		bool mobMoved = false;        // it has started moving (a fresh spawn standing still isn't trapped)
+
+		bool haveTarget = false;
+		glm::vec3 target{ 0.f };      // EQ coordinates of the spot we're going to (or standing at)
+		std::chrono::steady_clock::time_point nextPlan;
+		std::string lastProblem;      // logged once
+	};
 
 	struct Candidate
 	{
@@ -67,11 +107,21 @@ private:
 
 	bool PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, bool hardBreach);
 	void AbortMove(NavEndReason reason);   // stop our own move and finish it
-	// pathLength extends the move's timeout, so a far-away return point isn't given up on
-	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength);
+	// pathLength extends the move's timeout, so a far-away return point isn't given up on. verb replaces
+	// "moving out of"/"moving into"; quiet keeps frequent replans (lure) out of chat.
+	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength,
+		const char* verb = nullptr, bool quiet = false);
+
+	// path length to an EQ position under the rules of an autonomous move (hazards, room); -1 if none
+	float PathLengthTo(const glm::vec3& eqPos) const;
+	// is an (EQ X, EQ Y) spot inside the room boundary (or is there none)?
+	static bool InsideBoundary(const std::vector<glm::vec2>* boundary, const glm::vec2& eqXY);
 
 	// escape to the rule's return point (return=); false if no safe, reachable spot is near it
 	bool PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, const HazardReturn& ret);
+	// go to a return point; label/ruleId name the move, failKey logs "can't use it" once per key
+	bool PlanReturnTo(const HazardSnapshot& snapshot, const HazardReturn& ret, const std::string& label, int ruleId,
+		int failKey, const char* fallback, bool* resolved = nullptr);
 	// where the return point is right now, in EQ coordinates (z only meaningful when *hasZ)
 	bool ResolveReturnPoint(const HazardSnapshot& snapshot, const HazardReturn& ret, glm::vec3& eqPos, bool* hasZ) const;
 	// is a spot one autonomy would immediately want to leave again (inside a hard radius, or a soft one
@@ -90,6 +140,15 @@ private:
 
 	void RunStartCommands();
 	void RunEndCommands();
+
+	// lure (HazardLure.cpp)
+	void LurePulse(const std::shared_ptr<const HazardSnapshot>& snapshot);
+	bool HandleLureMoveEnded(NavEndReason reason);   // true if the lure took care of it
+	int FindLureAura(const HazardSnapshot& snapshot);
+	PlayerClient* FindLureMob();
+	bool PlanLure(const HazardSnapshot& snapshot, int auraIndex, PlayerClient* mob);
+	void EndLure(NavEndReason reason, const std::string& why);
+	void LureProblem(const std::string& problem);    // log once until it changes
 
 	float Random01();
 
@@ -150,6 +209,8 @@ private:
 	std::vector<Candidate> m_lastCandidates;
 	uint32_t m_lastFailedSpawnId = 0;
 	int m_lastReturnFailedRuleId = 0;      // "return point unusable" is logged once per rule
+
+	LureState m_lure;
 
 	std::mt19937 m_rng;
 

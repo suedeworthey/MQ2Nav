@@ -25,9 +25,10 @@
 #include <vector>
 
 class RenderGroup;
+class DebugDrawDX;
 class dtNavMeshQuery;
 class HazardMover;
-namespace nav { class MapCircle; }
+namespace nav { class MapCircle; class MapLine; }
 namespace eqlib { class PlayerClient; class EQGroundItem; }
 
 //----------------------------------------------------------------------------
@@ -92,17 +93,38 @@ struct HazardRule
 	HazardMode ConfiguredMode() const { return savedMode.value_or(mode); }
 };
 
+// A room (/nav room): a polygon on the map that autonomous moves (escapes, return points, seek zones,
+// lures) never leave while you're inside it. Corners are EQ (x, y, z); z is only used for drawing.
+struct HazardRoom
+{
+	std::string name;
+	std::vector<glm::vec3> corners;
+};
+
+// /nav lure: let a mob that chases you run into an aura (a trap) without entering the aura yourself.
+struct HazardLureSpec
+{
+	std::string mob;          // name (substring) of the mob that chases you
+	std::string aura;         // name (substring) of the aura to lead it into
+	float keep = 30.f;        // stay at least this far from the mob
+	float avoid = -1.f;       // aura radius to stay out of when no avoid rule exists for it (-1 = HazardDefaultHard)
+	float trap = -1.f;        // the lure is done once the mob is this close to the aura's centre (-1 = the aura radius)
+	float waitSeconds = 15.f; // how long to wait for the mob and the aura to show up
+	float timeoutSeconds = 60.f;
+	HazardReturn returnTo;    // where to go afterwards (return=)
+};
+
 // What a trigger does to its rule(s) when its chat text is seen.
-enum class HazardTriggerAction : uint8_t { Seek, Avoid, Enable, Disable };
+enum class HazardTriggerAction : uint8_t { Seek, Avoid, Enable, Disable, Lure };
 
 constexpr float kMaxTriggerSeconds = 86400.f;
 
 struct HazardTrigger
 {
 	int id = 0;
-	std::string text;                    // chat text; #*# is a wildcard, otherwise "contains"
+	std::string text;                    // chat text; #*# is a wildcard, otherwise "contains"; {me} = your name
 	HazardTriggerAction action = HazardTriggerAction::Avoid;
-	std::string target;                  // rule name (exact, case-insensitive)
+	std::string target;                  // rule name (exact, case-insensitive); for lure: the lure spec
 	std::optional<HazardMode> onlyMode;  // only rules configured with this mode (only=avoid|seek)
 	float seconds = 0.f;                 // > 0: undo after this long
 
@@ -111,8 +133,10 @@ struct HazardTrigger
 	bool anchoredStart = false;
 	bool anchoredEnd = false;
 	bool hasWildcard = false;
+	std::string compiledFor;             // the name {me} was replaced with
 
-	void Compile();
+	bool UsesMe() const;
+	void Compile(std::string_view myName = {});
 	bool Matches(std::string_view line) const;
 	bool Targets(const HazardRule& rule) const;
 };
@@ -246,6 +270,33 @@ public:
 	void ClearAnchor(int anchorId);
 
 	//------------------------------------------------------------------------
+	// rooms (persisted per zone)
+
+	const std::vector<HazardRoom>& GetRooms() const { return m_rooms; }
+	const std::string& GetActiveRoomName() const { return m_activeRoom; }
+
+	// The active room's outline as (EQ X, EQ Y) points, but only while the player is inside it (outside
+	// it, limiting moves to it would strand you). Autonomous moves stay inside this. null = no limit.
+	std::shared_ptr<const std::vector<glm::vec2>> GetMoveBoundary() const;
+
+	//------------------------------------------------------------------------
+	// lure
+
+	// parse "\"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [return=<where>]"
+	bool ParseLure(std::string_view args, HazardLureSpec& out, std::string& error) const;
+	std::string DescribeLure(const HazardLureSpec& spec) const;
+
+	bool StartLure(const HazardLureSpec& spec);
+	void StopLure();
+	bool IsLureActive() const;
+
+	// When a spawn appeared (OnAddSpawn), or a default time_point if it was already there when we started.
+	std::chrono::steady_clock::time_point GetSpawnSeenTime(uint32_t spawnId) const;
+
+	// the avoid rule for exactly this name (enabled, configured as avoid), or null
+	const HazardRule* FindAvoidRule(std::string_view pattern) const;
+
+	//------------------------------------------------------------------------
 	// commands / ui
 
 	// handles "/nav avoid ..." and "/nav hazard ..."; returns false if the line isn't a hazard command
@@ -313,6 +364,13 @@ private:
 	void PrintRules(HazardMode mode) const;
 	void PrintStatus() const;
 
+	HazardRoom* FindRoom(std::string_view name);
+	void RoomsChanged(bool save = true);   // rebuild the active outline, redraw, save
+	void PrintRooms() const;
+	bool HandleRoomCommand(const char* sub, char* mutableLine);
+	bool HandleLureCommand(const char* sub, char* mutableLine);
+	void DrawRoom(DebugDrawDX& dd) const;
+
 	using clock = std::chrono::steady_clock;
 
 	std::vector<HazardRule> m_rules;
@@ -351,9 +409,18 @@ private:
 	std::unique_ptr<HazardMover> m_mover;
 	bool m_autonomy = false;   // loaded per zone
 
+	std::vector<HazardRoom> m_rooms;
+	std::string m_activeRoom;
+	std::shared_ptr<const std::vector<glm::vec2>> m_activeOutline;   // active room, >= 3 corners
+
+	// when each spawn appeared (lure: the aura that spawned around the emote is yours)
+	std::unordered_map<uint32_t, clock::time_point> m_spawnSeen;
+
 	std::unique_ptr<RenderGroup> m_overlay;
 	std::vector<std::unique_ptr<nav::MapCircle>> m_mapCircles;
 	uint64_t m_mapVersion = 0;
+	std::unique_ptr<nav::MapLine> m_roomMapLine;
+	bool m_roomMapDirty = true;
 
 	mq::Signal<>::ScopedConnection m_meshChangedConn;
 };

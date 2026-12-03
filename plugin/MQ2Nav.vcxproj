@@ -145,6 +145,7 @@
     </ClCompile>
     <ClCompile Include="SwitchHandler.cpp" />
     <ClCompile Include="HazardManager.cpp" />
+    <ClCompile Include="HazardLure.cpp" />
     <ClCompile Include="HazardMover.cpp" />
     <ClCompile Include="KeybindHandler.cpp" />
     <ClCompile Include="MapAPI.cpp" />

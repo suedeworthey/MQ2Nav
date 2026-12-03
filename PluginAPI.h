@@ -24,9 +24,9 @@ namespace nav {
 //----------------------------------------------------------------------------
 
 // NavAPI interface version. 1 = original methods, 2 = adds the hazard methods (AddHazardRule ..
-// IsHazardMoveActive), 3 = adds hazard anchors. Calling a method the loaded MQ2Nav doesn't implement
-// would crash, so check NavSupportsAPIVersion(n) (or the GetNavAPIVersion export) before using newer methods.
-constexpr int NAV_API_VERSION = 3;
+// IsHazardMoveActive), 3 = adds hazard anchors, 4 = adds lures. Calling a method the loaded MQ2Nav doesn't
+// implement would crash, so check NavSupportsAPIVersion(n) (or the GetNavAPIVersion export) before using newer methods.
+constexpr int NAV_API_VERSION = 4;
 
 // For other plugins: true if the loaded MQ2Nav implements at least this NavAPI version.
 inline bool NavSupportsAPIVersion(int version)
@@ -211,6 +211,17 @@ public:
 	// the anchor is ignored. Calling again for the same spawn refreshes it. Returns an anchor id.
 	virtual int RequestHazardAnchor(uint32_t spawnId, float radius, uint32_t ttlMs) = 0;
 	virtual void ClearHazardAnchor(int anchorId) = 0;
+
+	//----------------------------------------------------------------------------
+	// Version 4
+
+	// Let a mob that chases you run into an aura without entering it yourself. spec uses the same arguments
+	// as "/nav lure", for example "\"mob_spawn\" into \"trap aura\" keep=30 return=raid". The lure waits for
+	// both to show up, then moves the character (HazardMoveStarted/Finished as for autonomy). Replaces a
+	// running lure. Returns false if the spec is invalid or hazard pathing is off.
+	virtual bool StartLure(std::string_view spec) = 0;
+	virtual void StopLure() = 0;
+	virtual bool IsLureActive() = 0;
 };
 
 } // namespace nav

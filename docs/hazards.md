@@ -176,6 +176,17 @@ It never fights you:
 * Pressing a movement key backs off for 2 seconds. If that pauses the move (MQ2Nav's auto-pause setting), the move counts as canceled.
 * A new `/nav` command from you or another plugin always wins.
 
+### Rooms
+
+If the encounter area is a boundary you mustn't leave, record it as a **room** by standing in each corner:
+
+```eqcommand
+/nav room add "Arena"
+/nav room corner "Arena"
+```
+
+While you're inside the active room, autonomous moves (escapes, return points, seek zones and [lures](lure.md)) only go to spots inside it, by paths that stay in it. Ordinary `/nav` commands aren't limited. See [/nav room](cmd-nav-room.md).
+
 ### What gets paused while moving
 
 | Setting | Default | What it does |
@@ -219,8 +230,10 @@ Here the circle is normally avoided. When the first emote shows up it becomes a 
 | `avoid` | Becomes an avoid rule (and is enabled) |
 | `enable` | Turned on, mode unchanged |
 | `disable` | Turned off: not tracked, doesn't affect paths |
+| `lure "<mob>" into "<aura>" ...` | Not a rule change: starts a [lure](lure.md) |
 
 * **Matching** is case-insensitive. Without wildcards, the text only has to appear somewhere in the line. `#*#` matches anything: `"Vulak shouts#*#"` must start the line, `"#*#run!"` must end it, `"#*#the circle#*#erupts#*#"` needs both parts in that order.
+* **`{me}`** in the text stands for your character's name: `"#*#{me}#*#"` only fires on the character an emote names.
 * **Target:** a rule's name in quotes: every rule with exactly that name. If you keep both an avoid and a seek rule for the same spawn, add `only=avoid` or `only=seek` to pick one. You can also give a rule id; it's saved as that rule's name and mode, since ids change when rules are removed.
 * **`for=<seconds>`:** undo the change after that long (at most a day). Firing again while it's active restarts the timer; when two timed triggers overlap, the later end time counts. Without `for=`, the change lasts until another trigger changes it back or you zone.
 * A trigger's change is **not saved**: the rule keeps its configured mode and enabled state in the INI, so it starts out that way the next time you zone in. `/nav avoid list` lists it under its configured mode and shows the trigger's change. Enabling or disabling the rule yourself makes your choice the configured state.
@@ -240,7 +253,8 @@ Triggers are saved per zone with the rules (see [Saved rules](#saved-rules)). Ma
 * Snapshot stats (hazards, navmesh polygons affected, rebuild time) and whether you're inside a hazard right now.
 * Autonomy on/off, mover state, tuning, the pause commands, and the escape points considered last time with their scores.
 * **Avoid current target**: adds a rule for your target's name with default radii.
-* The rule table (enable, remove), triggers (with any timed changes still running), tracked spawns with distances, and pathing tuning.
+* A running lure, with a button to stop it.
+* The rule table (enable, remove), triggers (with any timed changes still running), rooms (switch, remove), tracked spawns with distances, and pathing tuning.
 
 ## Settings
 
@@ -300,7 +314,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
 
 ### Saved rules
 
-Rules, triggers and the autonomy switch are stored per zone in `MQ2Nav.ini`:
+Rules, triggers, rooms and the autonomy switch are stored per zone in `MQ2Nav.ini`:
 
 ```ini
 [Hazards:sseru]
@@ -308,9 +322,12 @@ Autonomy=1
 Rule1=avoid|swirling void|untargetable|15|25|0|360|flee|1|1|loc:120.00 -340.00 12.50
 Rule2=avoid|Vulak|any|rampage|default|0|90|flee|1|1|raid
 Trigger1=seek|Ritual Circle|20|any|#*#draws power from the circle#*#
+Trigger2=lure|"mob_spawn" into "trap aura" keep=30 return=raid|0|any|#*#{me}#*#
+Room1=Arena|-1250.00 830.00 12.00,-1250.00 1010.00 12.00,-1080.00 1010.00 12.00,-1080.00 830.00 12.00
+ActiveRoom=Arena
 ```
 
-Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none). Trigger fields: action, target rule name, seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence never appear here.
+Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none). Trigger fields: action, target rule name (for `lure`: the lure), seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Room: name, then corners as `y x z`, comma-separated. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence, and the temporary rules a lure adds, never appear here.
 
 ## Limits and troubleshooting
 
@@ -322,6 +339,7 @@ Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), h
 
 ## See also
 
-* [/nav avoid](cmd-nav-avoid.md), [/nav seek](cmd-nav-seek.md), [/nav trigger](cmd-nav-trigger.md), [/nav hazard](cmd-nav-hazard.md)
+* [/nav avoid](cmd-nav-avoid.md), [/nav seek](cmd-nav-seek.md), [/nav trigger](cmd-nav-trigger.md), [/nav hazard](cmd-nav-hazard.md), [/nav room](cmd-nav-room.md), [/nav lure](cmd-nav-lure.md)
+* [Luring a mob into an aura](lure.md)
 * [Ledge drop links](drop-links.md)
 * [Hazard API for plugin authors](api-hazards.md)

@@ -10,6 +10,7 @@ tags:
 <!--cmd-syntax-start-->
 ```eqcommand
 /nav trigger add "<chat text>" seek|avoid|enable|disable <id|"name"> [only=avoid|seek] [for=<seconds>]
+/nav trigger add "<chat text>" lure "<mob>" into "<aura>" [lure options]
 /nav trigger remove <id>
 /nav trigger list
 /nav trigger clear
@@ -20,16 +21,17 @@ tags:
 ## Description
 
 <!--cmd-desc-start-->
-Manages chat triggers for the current zone: when a chat line matching the text shows up, the target hazard rule is switched to seek or avoid, or enabled or disabled. See [Hazard avoidance](hazards.md#triggers).
+Manages chat triggers for the current zone: when a chat line matching the text shows up, the target hazard rule is switched to seek or avoid, or enabled or disabled, or a [lure](lure.md) starts. See [Hazard avoidance](hazards.md#triggers).
 <!--cmd-desc-end-->
 
 ## Options
 
 | Option | Description |
 |---|---|
-| `add "<chat text>"` | Text to look for, case-insensitive. `#*#` matches anything; without it, the text may appear anywhere in the line. Can't contain `\|`. |
+| `add "<chat text>"` | Text to look for, case-insensitive. `#*#` matches anything; without it, the text may appear anywhere in the line. `{me}` stands for your character's name, so `"#*#{me}#*#"` only fires for the character a line names. Can't contain `\|`. |
 | `seek`, `avoid` | Switch the rule to that mode and enable it. |
 | `enable`, `disable` | Turn the rule on or off without changing its mode. |
+| `lure "<mob>" into "<aura>"` | Start a [lure](cmd-nav-lure.md); the rest of the line takes the same options as `/nav lure` (`keep=`, `avoid=`, `trap=`, `wait=`, `timeout=`, `return=`). `return=here` means where you stand when the line shows up. |
 | `<id\|"name">` | The rule to change: its name in quotes (every rule with exactly that name), or its id from `/nav avoid list` / `/nav seek list` (saved as that rule's name and mode). |
 | `only=avoid\|seek` | With a name: only rules configured with that mode, when you have both for one spawn. |
 | `for=<seconds>` | Undo the change after this long (up to 86400). A repeat restarts the timer. |
@@ -47,4 +49,5 @@ Changes made by a trigger aren't saved; the rule loads with its configured mode 
 /nav trigger add "#*#draws power from the circle#*#" seek "Ritual Circle" for=20
 /nav trigger add "Vulak shouts#*#fire#*#" enable "fire pool"
 /nav trigger test "Vulak shouts, 'Burn in fire!'"
+/nav trigger add "#*#turns its gaze upon {me}#*#" lure "mob_spawn" into "trap aura" keep=30 return=raid
 ```

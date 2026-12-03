@@ -116,6 +116,10 @@ struct DestinationInfo
 	int searchRadius = 0;
 	glm::vec3 searchOrigin{ 0.f };
 
+	// room boundary (/nav room), set by hazard autonomy for its own moves: the path only uses navmesh
+	// polygons overlapping this polygon of (EQ X, EQ Y) points. null = no boundary.
+	std::shared_ptr<const std::vector<glm::vec2>> boundary;
+
 	bool valid = false;
 };
 
@@ -235,6 +239,8 @@ public:
 
 	// Check how far away a point is (given a coordinate string)
 	float GetNavigationPathLength(std::string_view line);
+	// the same for a parsed destination (e.g. one with a boundary set); -1 if there's no path
+	float GetNavigationPathLength(const std::shared_ptr<DestinationInfo>& pos);
 
 	// Parse a destination command from string
 	std::shared_ptr<DestinationInfo> ParseDestination(std::string_view line,
@@ -272,8 +278,6 @@ private:
 	std::shared_ptr<DestinationInfo> ParseDestinationInternal(std::string_view line, int& argIndex);
 
 	//----------------------------------------------------------------------------
-
-	float GetNavigationPathLength(const std::shared_ptr<DestinationInfo>& pos);
 
 	void AttemptClick();
 

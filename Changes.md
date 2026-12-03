@@ -18,6 +18,12 @@ Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] 
 **Chat triggers**
 `/nav trigger add "<chat text>" seek|avoid|enable|disable <rule> [for=<seconds>]`: switch a hazard rule when an emote or shout shows up, e.g. "stand in the circle now" / "get out of the circle". Supports `#*#` wildcards; `/nav trigger test` tries a line without the encounter.
 
+**Lures** (see [docs/lure.md](docs/lure.md))
+`/nav lure "<mob>" into "<aura>" [keep=<n>] [return=...]`: when a mob chases you, lead it into an aura (a trap) without stepping into it yourself. Nav stands on the far side of the aura so the mob's straight line to you runs through it, backs off as it closes in, and handles walls, corners and starting on the wrong side. Triggers can start a lure, and `{me}` in trigger text matches your character's name, so only the called-out character reacts: `/nav trigger add "#*#{me}#*#" lure "mob_spawn" into "trap aura"`.
+
+**Rooms**
+`/nav room add "<name>"` and `/nav room corner "<name>"` in each corner: while you're inside the active room, autonomous moves (escapes, return points, seek zones, lures) never leave it.
+
 **Ledge drop links** (see [docs/drop-links.md](docs/drop-links.md))
 New *Drop* and *Drop (levitate)* connection areas in MeshGenerator: one-way shortcuts off ledges that are only taken when the fall is within `MaxSafeDropHeight` or while levitating. The Connections tool can generate them for a whole zone (*Generate drop links*), optionally over window sills and low walls.
 
@@ -26,7 +32,7 @@ Restrict a path to navmesh within a radius of a point, e.g. to keep pulls inside
 
 ### Plugin API
 
-* `NavAPI` gained hazard methods (check `nav::NavSupportsAPIVersion(2)` before using them), hazard anchors (version 3) and the `HazardMoveStarted` / `HazardMoveFinished` observer events. See [docs/api-hazards.md](docs/api-hazards.md).
+* `NavAPI` gained hazard methods (check `nav::NavSupportsAPIVersion(2)` before using them), hazard anchors (version 3), lures (version 4) and the `HazardMoveStarted` / `HazardMoveFinished` observer events. See [docs/api-hazards.md](docs/api-hazards.md).
 * `NavFailed` is now also sent when a hazard blocks an active path, after the `NavCanceled` that ends the command.
 * `NavigationOptions` / `NavCommandState` layouts are unchanged (new options are kept internally), so existing observers keep working.
 

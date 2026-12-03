@@ -24,6 +24,9 @@
     <ClCompile Include="HazardManager.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="HazardLure.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="HazardMover.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

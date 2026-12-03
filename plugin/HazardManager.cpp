@@ -297,6 +297,7 @@ void HazardManager::Shutdown()
 	}
 
 	m_mapCircles.clear();
+	m_roomMapLine.reset();
 	m_instances.clear();
 	m_snapshot.reset();
 	m_meshChangedConn.Disconnect();
@@ -305,7 +306,54 @@ void HazardManager::Shutdown()
 void HazardManager::OnBeginZone()
 {
 	m_mover->OnBeginZone();
+	m_spawnSeen.clear();
 	ClearInstances();
+}
+
+std::chrono::steady_clock::time_point HazardManager::GetSpawnSeenTime(uint32_t spawnId) const
+{
+	auto it = m_spawnSeen.find(spawnId);
+	return it != m_spawnSeen.end() ? it->second : clock::time_point{};
+}
+
+const HazardRule* HazardManager::FindAvoidRule(std::string_view pattern) const
+{
+	for (const HazardRule& rule : m_rules)
+	{
+		if (rule.enabled && rule.ConfiguredMode() == HazardMode::Avoid && rule.mode == HazardMode::Avoid
+			&& !rule.groundItem && mq::ci_equals(rule.pattern, pattern))
+		{
+			return &rule;
+		}
+	}
+	return nullptr;
+}
+
+std::shared_ptr<const std::vector<glm::vec2>> HazardManager::GetMoveBoundary() const
+{
+	if (!m_activeOutline)
+		return nullptr;
+
+	// outside the room, limiting moves to it would leave nowhere to go
+	glm::vec3 me = PlayerMeshPos();
+	if (!hazard::PointInPolygon(glm::vec2{ me.x, me.z }, *m_activeOutline))
+		return nullptr;
+	return m_activeOutline;
+}
+
+bool HazardManager::StartLure(const HazardLureSpec& spec)
+{
+	return m_mover->StartLure(spec);
+}
+
+void HazardManager::StopLure()
+{
+	m_mover->StopLure("stopped");
+}
+
+bool HazardManager::IsLureActive() const
+{
+	return m_mover->IsLureActive();
 }
 
 void HazardManager::SetAutonomy(bool enabled)
@@ -407,7 +455,13 @@ void HazardManager::OnPulse()
 
 void HazardManager::OnAddSpawn(PlayerClient* pSpawn)
 {
-	if (!pSpawn || m_rules.empty())
+	if (!pSpawn)
+		return;
+
+	// when it appeared: a lure picks the aura that spawned around the time of your emote
+	m_spawnSeen[pSpawn->SpawnID] = clock::now();
+
+	if (m_rules.empty())
 		return;
 
 	// Name and SpawnID are valid here, but position may not be final yet; RefreshInstances fixes that.
@@ -416,6 +470,9 @@ void HazardManager::OnAddSpawn(PlayerClient* pSpawn)
 
 void HazardManager::OnRemoveSpawn(PlayerClient* pSpawn)
 {
+	if (pSpawn)
+		m_spawnSeen.erase(pSpawn->SpawnID);
+
 	auto it = std::remove_if(m_instances.begin(), m_instances.end(),
 		[pSpawn](const Instance& inst) { return inst.ptr == pSpawn; });
 
@@ -936,12 +993,13 @@ void HazardManager::UpdateVisuals()
 		m_overlayDirty = false;
 		m_overlay->Reset();
 
-		if (settings.hazard_show_overlay && !m_instances.empty())
+		if (settings.hazard_show_overlay && (!m_instances.empty() || !m_rooms.empty()))
 		{
 			DebugDrawDX dd(m_overlay.get());
 			std::vector<glm::vec2> outline;
 
 			dd.begin(DU_DRAW_LINES, 2.0f);
+			DrawRoom(dd);
 			for (const Instance& inst : m_instances)
 			{
 				const HazardRule* rule = FindRule(inst.ruleId);
@@ -980,6 +1038,26 @@ void HazardManager::UpdateVisuals()
 				}
 			}
 			dd.end();
+		}
+	}
+
+	// the active room's outline on the map (only when it changes)
+	if (m_roomMapDirty)
+	{
+		m_roomMapDirty = false;
+		m_roomMapLine.reset();
+
+		auto active = std::find_if(m_rooms.begin(), m_rooms.end(),
+			[&](const HazardRoom& r) { return mq::ci_equals(r.name, m_activeRoom); });
+		if (settings.hazard_show_map && active != m_rooms.end() && active->corners.size() >= 2)
+		{
+			m_roomMapLine = std::make_unique<nav::MapLine>();
+			m_roomMapLine->SetColor(0xff00c8ff);
+			m_roomMapLine->SetLayer(settings.hazard_map_layer);
+			for (const glm::vec3& c : active->corners)
+				m_roomMapLine->AddPoint({ c.x, c.z, c.y }); // map lines take navmesh coordinates
+			if (active->corners.size() >= 3)
+				m_roomMapLine->AddPoint({ active->corners[0].x, active->corners[0].z, active->corners[0].y });
 		}
 	}
 
@@ -1434,6 +1512,98 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 }
 
 //----------------------------------------------------------------------------
+// lure
+
+bool HazardManager::ParseLure(std::string_view args, HazardLureSpec& out, std::string& error) const
+{
+	char line[MAX_STRING] = { 0 };
+	strncpy_s(line, args.data(), std::min(args.size(), sizeof(line) - 1));
+	char buffer[MAX_STRING] = { 0 };
+
+	HazardLureSpec spec;
+
+	GetArg(buffer, line, 1);
+	spec.mob = buffer;
+
+	// "<mob>" into "<aura>"; the "into" is optional
+	int idx = 2;
+	GetArg(buffer, line, idx++);
+	if (mq::ci_equals(buffer, "into"))
+		GetArg(buffer, line, idx++);
+	spec.aura = buffer;
+
+	if (spec.mob.empty() || spec.aura.empty() || spec.aura.find('=') != std::string::npos)
+	{
+		error = "expected \"<mob>\" into \"<aura>\"";
+		return false;
+	}
+	if (spec.mob.find('|') != std::string::npos || spec.aura.find('|') != std::string::npos)
+	{
+		error = "names can't contain '|'";
+		return false;
+	}
+
+	for (;; ++idx)
+	{
+		GetArg(buffer, line, idx);
+		if (!buffer[0])
+			break;
+
+		std::string_view arg{ buffer };
+		size_t eq = arg.find('=');
+		std::string_view key = arg.substr(0, eq);
+		std::string_view value = eq == std::string_view::npos ? std::string_view{} : arg.substr(eq + 1);
+
+		auto number = [&](float& target, float minValue, float maxValue) -> bool
+		{
+			float v = GetFloatFromString(value, -1.f);
+			if (v < minValue || v > maxValue)
+			{
+				error = fmt::format("bad {} '{}' ({:g} to {:g})", key, value, minValue, maxValue);
+				return false;
+			}
+			target = v;
+			return true;
+		};
+
+		if (mq::ci_equals(key, "keep")) { if (!number(spec.keep, 1.f, 500.f)) return false; }
+		else if (mq::ci_equals(key, "avoid") || mq::ci_equals(key, "hard")) { if (!number(spec.avoid, 1.f, 500.f)) return false; }
+		else if (mq::ci_equals(key, "trap")) { if (!number(spec.trap, 0.5f, 500.f)) return false; }
+		else if (mq::ci_equals(key, "wait")) { if (!number(spec.waitSeconds, 0.f, 600.f)) return false; }
+		else if (mq::ci_equals(key, "timeout")) { if (!number(spec.timeoutSeconds, 1.f, 600.f)) return false; }
+		else if (mq::ci_equals(key, "return"))
+		{
+			if (!ParseReturn(value, spec.returnTo, error))
+				return false;
+		}
+		else
+		{
+			error = fmt::format("unknown option '{}' (keep=, avoid=, trap=, wait=, timeout=, return=)", arg);
+			return false;
+		}
+	}
+
+	out = spec;
+	return true;
+}
+
+std::string HazardManager::DescribeLure(const HazardLureSpec& spec) const
+{
+	std::string text = fmt::format("\"{}\" into \"{}\" keep={:g}", spec.mob, spec.aura, spec.keep);
+	if (spec.avoid > 0.f)
+		text += fmt::format(" avoid={:g}", spec.avoid);
+	if (spec.trap > 0.f)
+		text += fmt::format(" trap={:g}", spec.trap);
+	text += fmt::format(" wait={:g} timeout={:g}", spec.waitSeconds, spec.timeoutSeconds);
+	if (spec.returnTo.IsSet())
+	{
+		std::string ret = ReturnToString(spec.returnTo);
+		text += ret.find(' ') != std::string::npos ? fmt::format(" return=\"{}\"", ret) : fmt::format(" return={}", ret);
+	}
+	return text;
+}
+
+//----------------------------------------------------------------------------
 // triggers
 
 namespace {
@@ -1446,6 +1616,7 @@ const char* TriggerActionName(HazardTriggerAction action)
 	case HazardTriggerAction::Avoid: return "avoid";
 	case HazardTriggerAction::Enable: return "enable";
 	case HazardTriggerAction::Disable: return "disable";
+	case HazardTriggerAction::Lure: return "lure";
 	}
 	return "?";
 }
@@ -1456,7 +1627,17 @@ bool ParseTriggerAction(std::string_view text, HazardTriggerAction& out)
 	if (mq::ci_equals(text, "avoid")) { out = HazardTriggerAction::Avoid; return true; }
 	if (mq::ci_equals(text, "enable") || mq::ci_equals(text, "on")) { out = HazardTriggerAction::Enable; return true; }
 	if (mq::ci_equals(text, "disable") || mq::ci_equals(text, "off")) { out = HazardTriggerAction::Disable; return true; }
+	if (mq::ci_equals(text, "lure")) { out = HazardTriggerAction::Lure; return true; }
 	return false;
+}
+
+constexpr std::string_view kMeToken = "{me}";
+
+// your name as it appears in chat (emotes address you by it)
+std::string MyChatName()
+{
+	PlayerClient* me = pLocalPlayer;
+	return me ? std::string(me->DisplayedName) : std::string();
 }
 
 bool ParseModeName(std::string_view text, HazardMode& out)
@@ -1519,11 +1700,24 @@ bool IsPlayerChatLine(std::string_view line)
 
 } // namespace
 
-// Split the text at #*# once: "#*#feel the pull#*#" -> segments "feel the pull", not anchored.
-void HazardTrigger::Compile()
+bool HazardTrigger::UsesMe() const
+{
+	return mq::ci_find_substr(text, kMeToken) != -1;
+}
+
+// Split the text at #*# once: "#*#feel the pull#*#" -> segments "feel the pull", not anchored. {me} is
+// replaced with your name (until we know it, it stays as is and matches nothing real).
+void HazardTrigger::Compile(std::string_view myName)
 {
 	constexpr std::string_view wildcard = "#*#";
-	std::string_view pattern = text;
+	std::string expanded = text;
+	if (!myName.empty())
+	{
+		for (int pos; (pos = mq::ci_find_substr(expanded, kMeToken)) != -1;)
+			expanded.replace(pos, kMeToken.size(), myName);
+	}
+	compiledFor = std::string(myName);
+	std::string_view pattern = expanded;
 
 	segments.clear();
 	hasWildcard = pattern.find(wildcard) != std::string_view::npos;
@@ -1625,8 +1819,29 @@ bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std:
 	GetArg(buffer, line, 2);
 	if (!ParseTriggerAction(buffer, trigger.action))
 	{
-		error = fmt::format("unknown action '{}' (seek|avoid|enable|disable)", buffer);
+		error = fmt::format("unknown action '{}' (seek|avoid|enable|disable|lure)", buffer);
 		return false;
+	}
+
+	// lure: the rest of the line is the lure, checked now and parsed again when the trigger fires
+	// (so return=here means where you stand then)
+	if (trigger.action == HazardTriggerAction::Lure)
+	{
+		std::string spec = GetNextArg(line, 2);
+		mq::trim(spec);
+		if (spec.find('|') != std::string::npos)
+		{
+			error = "the lure can't contain '|'";
+			return false;
+		}
+		HazardLureSpec lure;
+		if (!ParseLure(spec, lure, error))
+			return false;
+
+		trigger.target = spec;
+		trigger.Compile(MyChatName());
+		out = trigger;
+		return true;
 	}
 
 	GetArg(buffer, line, 3);
@@ -1689,7 +1904,7 @@ bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std:
 		}
 	}
 
-	trigger.Compile();
+	trigger.Compile(MyChatName());
 	out = trigger;
 	return true;
 }
@@ -1721,6 +1936,9 @@ void HazardManager::ClearTriggers()
 
 std::string HazardManager::DescribeTrigger(const HazardTrigger& trigger) const
 {
+	if (trigger.action == HazardTriggerAction::Lure)
+		return fmt::format("\"{}\" lure {}", trigger.text, trigger.target);
+
 	std::string text = fmt::format("\"{}\" {} \"{}\"", trigger.text, TriggerActionName(trigger.action), trigger.target);
 	if (trigger.onlyMode)
 		text += trigger.onlyMode == HazardMode::Seek ? " only=seek" : " only=avoid";
@@ -1736,8 +1954,18 @@ int HazardManager::OnIncomingChat(std::string_view line, bool isTest)
 
 	bool checkedSpeaker = false;
 	int fired = 0;
-	for (const HazardTrigger& trigger : m_triggers)
+	std::string myName;
+	for (HazardTrigger& trigger : m_triggers)
 	{
+		// {me}: compiled for the current character's name (loaded before we knew it, or you switched)
+		if (trigger.UsesMe())
+		{
+			if (myName.empty())
+				myName = MyChatName();
+			if (!myName.empty() && trigger.compiledFor != myName)
+				trigger.Compile(myName);
+		}
+
 		if (!trigger.Matches(line))
 			continue;
 
@@ -1786,6 +2014,20 @@ void HazardManager::ApplyRuleOverride(HazardRule& rule, std::optional<HazardMode
 
 void HazardManager::FireTrigger(const HazardTrigger& trigger)
 {
+	if (trigger.action == HazardTriggerAction::Lure)
+	{
+		HazardLureSpec lure;
+		std::string error;
+		if (!ParseLure(trigger.target, lure, error))
+		{
+			SPDLOG_ERROR("Hazard trigger {}: bad lure ({})", trigger.id, error);
+			return;
+		}
+		SPDLOG_INFO("Hazard trigger {}: lure {}", trigger.id, DescribeLure(lure));
+		StartLure(lure);
+		return;
+	}
+
 	std::optional<HazardMode> mode;
 	std::optional<bool> enabled;
 	switch (trigger.action)
@@ -1929,7 +2171,7 @@ bool HazardManager::DeserializeTrigger(std::string_view data, HazardTrigger& out
 	if (trigger.target.empty() || trigger.text.empty())
 		return false;
 
-	trigger.Compile();
+	trigger.Compile(MyChatName());
 	out = trigger;
 	return true;
 }
@@ -2001,10 +2243,19 @@ void HazardManager::LoadRules(int zoneId)
 	m_triggers.clear();
 	m_nextTriggerId = 1;
 	m_reverts.clear();
+	m_rooms.clear();
+	m_activeRoom.clear();
 	m_rescanRequested = true;
 	m_dirty = true;
 	m_autonomy = false;
 	m_mover->SetEnabled(false);
+
+	// rooms are drawn and limit moves as soon as they're loaded
+	struct RoomsLoaded
+	{
+		HazardManager* self;
+		~RoomsLoaded() { self->RoomsChanged(false); }
+	} roomsLoaded{ this };
 
 	if (zoneId == -1)
 		return;
@@ -2024,6 +2275,37 @@ void HazardManager::LoadRules(int zoneId)
 		{
 			m_autonomy = GetIntFromString(value, 0) != 0;
 			m_mover->SetEnabled(m_autonomy);
+			continue;
+		}
+
+		if (!_stricmp(key, "ActiveRoom"))
+		{
+			m_activeRoom = value;
+			continue;
+		}
+
+		// RoomN=name|y x z,y x z,...
+		if (!_strnicmp(key, "Room", 4))
+		{
+			std::vector<std::string_view> parts = mq::split_view(value, '|');
+			HazardRoom room;
+			if (!parts.empty() && parts.size() <= 2 && !parts[0].empty())
+			{
+				room.name = std::string(parts[0]);
+				for (std::string_view corner : mq::split_view(parts.size() == 2 ? parts[1] : std::string_view{}, ','))
+				{
+					std::vector<std::string_view> xyz = mq::split_view(corner, ' ');
+					if (xyz.size() != 3)
+						continue;
+					room.corners.emplace_back(GetFloatFromString(xyz[1], 0.f), GetFloatFromString(xyz[0], 0.f),
+						GetFloatFromString(xyz[2], 0.f));
+				}
+				m_rooms.push_back(std::move(room));
+			}
+			else
+			{
+				SPDLOG_WARN("Hazard: ignoring invalid room {}={} in [{}]", key, value, section);
+			}
 			continue;
 		}
 
@@ -2089,6 +2371,25 @@ void HazardManager::SaveRules()
 	for (const HazardTrigger& trigger : m_triggers)
 	{
 		data += fmt::format("Trigger{}={}", n++, SerializeTrigger(trigger));
+		data.push_back('\0');
+	}
+
+	n = 1;
+	for (const HazardRoom& room : m_rooms)
+	{
+		std::string corners;
+		for (const glm::vec3& c : room.corners)
+		{
+			if (!corners.empty())
+				corners.push_back(',');
+			corners += fmt::format("{:.2f} {:.2f} {:.2f}", c.y, c.x, c.z);
+		}
+		data += fmt::format("Room{}={}|{}", n++, room.name, corners);
+		data.push_back('\0');
+	}
+	if (!m_activeRoom.empty())
+	{
+		data += fmt::format("ActiveRoom={}", m_activeRoom);
 		data.push_back('\0');
 	}
 
@@ -2167,6 +2468,273 @@ void HazardManager::PrintStatus() const
 		settings.hazard_pause_cwtn ? "g" : "r", settings.hazard_pause_cwtn ? "on" : "off");
 	if (inside)
 		WriteChatf(PLUGIN_MSG "  You are \arINSIDE\ax %s", insideName.c_str());
+	if (!m_activeRoom.empty())
+	{
+		WriteChatf(PLUGIN_MSG "  Room \ag%s\ax%s", m_activeRoom.c_str(), !m_activeOutline ? " (needs 3 corners)"
+			: GetMoveBoundary() ? ", you're inside it" : ", \ayyou're outside it\ax (not limiting moves)");
+	}
+	if (m_mover->IsLureActive())
+		m_mover->PrintLureStatus();
+}
+
+//----------------------------------------------------------------------------
+// rooms
+
+HazardRoom* HazardManager::FindRoom(std::string_view name)
+{
+	for (HazardRoom& room : m_rooms)
+	{
+		if (mq::ci_equals(room.name, name))
+			return &room;
+	}
+	return nullptr;
+}
+
+void HazardManager::RoomsChanged(bool save)
+{
+	m_activeOutline.reset();
+	for (const HazardRoom& room : m_rooms)
+	{
+		if (room.corners.size() >= 3 && mq::ci_equals(room.name, m_activeRoom))
+		{
+			auto outline = std::make_shared<std::vector<glm::vec2>>();
+			for (const glm::vec3& c : room.corners)
+				outline->emplace_back(c.x, c.y);
+			m_activeOutline = std::move(outline);
+			break;
+		}
+	}
+
+	m_overlayDirty = true;
+	m_roomMapDirty = true;
+	if (save)
+		SaveRules();
+	UpdateVisuals();
+}
+
+void HazardManager::PrintRooms() const
+{
+	if (m_rooms.empty())
+	{
+		WriteChatf(PLUGIN_MSG "No rooms for \ag%s\ax. /nav room add \"<name>\", then /nav room corner \"<name>\" in each corner.",
+			GetShortZone(m_zoneId));
+		return;
+	}
+
+	WriteChatf(PLUGIN_MSG "Rooms for \ag%s\ax:", GetShortZone(m_zoneId));
+	for (const HazardRoom& room : m_rooms)
+	{
+		const bool active = mq::ci_equals(room.name, m_activeRoom);
+		WriteChatf(PLUGIN_MSG "  \at%s\ax: %d corner(s)%s%s", room.name.c_str(), static_cast<int>(room.corners.size()),
+			active ? " \ag(active)\ax" : "", room.corners.size() < 3 ? " \ay(needs at least 3)\ax" : "");
+	}
+}
+
+void HazardManager::DrawRoom(DebugDrawDX& dd) const
+{
+	for (const HazardRoom& room : m_rooms)
+	{
+		if (room.corners.size() < 2)
+			continue;
+
+		const bool active = mq::ci_equals(room.name, m_activeRoom);
+		const unsigned int color = active ? DXColor(0, 200, 255, 255) : DXColor(0, 120, 160, 140);
+		const size_t n = room.corners.size();
+		const size_t edges = n >= 3 ? n : n - 1; // closed once it's a polygon
+		for (size_t i = 0; i < edges; ++i)
+		{
+			const glm::vec3& a = room.corners[i];
+			const glm::vec3& b = room.corners[(i + 1) % n];
+			dd.vertex(a.x, a.z + 0.5f, a.y, color);
+			dd.vertex(b.x, b.z + 0.5f, b.y, color);
+		}
+	}
+}
+
+bool HazardManager::HandleRoomCommand(const char* sub, char* mutableLine)
+{
+	char name[MAX_STRING] = { 0 };
+	GetArg(name, mutableLine, 3);
+
+	auto needName = [&](const char* usage)
+	{
+		if (name[0])
+			return true;
+		SPDLOG_ERROR("Usage: /nav room {}", usage);
+		return false;
+	};
+
+	if (!_stricmp(sub, "add"))
+	{
+		if (!needName("add \"<name>\""))
+			return true;
+		if (strpbrk(name, "|,"))
+		{
+			SPDLOG_ERROR("Room names can't contain '|' or ','");
+			return true;
+		}
+		if (FindRoom(name))
+		{
+			SPDLOG_ERROR("Room \"{}\" already exists", name);
+			return true;
+		}
+
+		m_rooms.push_back({ name, {} });
+		if (m_activeRoom.empty())
+			m_activeRoom = name;
+		RoomsChanged();
+		SPDLOG_INFO("Added room \"{}\"{}. Stand in each corner (in order around the room) and use /nav room corner \"{}\"",
+			name, mq::ci_equals(m_activeRoom, name) ? " (active)" : "", name);
+		return true;
+	}
+
+	if (!_stricmp(sub, "corner"))
+	{
+		if (!needName("corner \"<name>\" [<y> <x> [<z>]]"))
+			return true;
+		HazardRoom* room = FindRoom(name);
+		if (!room)
+		{
+			SPDLOG_ERROR("No room \"{}\" (/nav room add \"{}\" first)", name, name);
+			return true;
+		}
+
+		// your position, or "y x [z]" like /loc
+		glm::vec3 corner{ 0.f };
+		char y[MAX_STRING] = { 0 }, x[MAX_STRING] = { 0 }, z[MAX_STRING] = { 0 };
+		GetArg(y, mutableLine, 4);
+		GetArg(x, mutableLine, 5);
+		GetArg(z, mutableLine, 6);
+		PlayerClient* me = pControlledPlayer ? pControlledPlayer : pLocalPlayer;
+		if (y[0])
+		{
+			float fy = GetFloatFromString(y, FLT_MAX), fx = GetFloatFromString(x, FLT_MAX);
+			if (fy == FLT_MAX || fx == FLT_MAX)
+			{
+				SPDLOG_ERROR("Usage: /nav room corner \"<name>\" [<y> <x> [<z>]]");
+				return true;
+			}
+			float fz = z[0] ? GetFloatFromString(z, 0.f) : (me ? me->FloorHeight : 0.f);
+			corner = { fx, fy, fz };
+		}
+		else if (me)
+		{
+			corner = { me->X, me->Y, me->FloorHeight };
+		}
+		else
+		{
+			return true;
+		}
+
+		room->corners.push_back(corner);
+		RoomsChanged();
+		SPDLOG_INFO("Room \"{}\": corner {} at {:.1f}, {:.1f}{}", room->name, room->corners.size(), corner.y, corner.x,
+			room->corners.size() < 3 ? " (at least 3 needed)" : "");
+		return true;
+	}
+
+	if (!_stricmp(sub, "undo"))
+	{
+		if (!needName("undo \"<name>\""))
+			return true;
+		HazardRoom* room = FindRoom(name);
+		if (!room || room->corners.empty())
+		{
+			SPDLOG_ERROR("No corner to remove in \"{}\"", name);
+			return true;
+		}
+		room->corners.pop_back();
+		RoomsChanged();
+		SPDLOG_INFO("Room \"{}\": removed the last corner, {} left", room->name, room->corners.size());
+		return true;
+	}
+
+	if (!_stricmp(sub, "use"))
+	{
+		if (!needName("use \"<name>\""))
+			return true;
+		HazardRoom* room = FindRoom(name);
+		if (!room)
+		{
+			SPDLOG_ERROR("No room \"{}\"", name);
+			return true;
+		}
+		m_activeRoom = room->name;
+		RoomsChanged();
+		SPDLOG_INFO("Room \"{}\" is active: autonomous moves stay inside it while you are{}", room->name,
+			room->corners.size() < 3 ? " (once it has 3 corners)" : "");
+		return true;
+	}
+
+	if (!_stricmp(sub, "off"))
+	{
+		m_activeRoom.clear();
+		RoomsChanged();
+		SPDLOG_INFO("No active room");
+		return true;
+	}
+
+	if (!_stricmp(sub, "remove") || !_stricmp(sub, "delete"))
+	{
+		if (!needName("remove \"<name>\""))
+			return true;
+		auto it = std::find_if(m_rooms.begin(), m_rooms.end(),
+			[&](const HazardRoom& r) { return mq::ci_equals(r.name, name); });
+		if (it == m_rooms.end())
+		{
+			SPDLOG_ERROR("No room \"{}\"", name);
+			return true;
+		}
+		if (mq::ci_equals(it->name, m_activeRoom))
+			m_activeRoom.clear();
+		m_rooms.erase(it);
+		RoomsChanged();
+		SPDLOG_INFO("Removed room \"{}\"", name);
+		return true;
+	}
+
+	if (!_stricmp(sub, "list") || !sub[0])
+	{
+		PrintRooms();
+		return true;
+	}
+
+	SPDLOG_ERROR("Usage: /nav room add|corner|undo|use|remove \"<name>\", /nav room off, /nav room list");
+	return true;
+}
+
+//----------------------------------------------------------------------------
+// lure commands
+
+bool HazardManager::HandleLureCommand(const char* sub, char* mutableLine)
+{
+	if (!_stricmp(sub, "stop"))
+	{
+		if (m_mover->IsLureActive())
+			m_mover->StopLure("stopped");
+		else
+			SPDLOG_INFO("No lure running");
+		return true;
+	}
+
+	if (!_stricmp(sub, "status") || !sub[0])
+	{
+		m_mover->PrintLureStatus();
+		return true;
+	}
+
+	const char* rest = GetNextArg(mutableLine, 1);
+	HazardLureSpec spec;
+	std::string error;
+	if (!ParseLure(rest ? rest : "", spec, error))
+	{
+		SPDLOG_ERROR("Invalid lure: {}", error);
+		SPDLOG_ERROR("Usage: /nav lure \"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [return=<where>]");
+		return true;
+	}
+
+	m_mover->StartLure(spec);
+	return true;
 }
 
 static void HazardHelp()
@@ -2183,8 +2751,11 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off\ax - pause your CWTN class plugin during those moves (default on; only if ${CWTN.Paused} is FALSE)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard). Lines from players are ignored (HazardTriggerFromPlayers).");
+	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard, {me} = your name). Lines from players are ignored (HazardTriggerFromPlayers).");
+	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" lure \"<mob>\" into \"<aura>\" [options]\ax - start a lure when the line shows up, e.g. \"#*#{me}#*#\"");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger list\ax, \ag/nav trigger remove <id>\ax, \ag/nav trigger clear\ax, \ag/nav trigger test \"<line>\"\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav lure \"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [return=<where>]\ax - let the mob chase you into the aura without entering it yourself. \ag/nav lure stop|status\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav room add|corner|undo|use|remove \"<name>\"\ax, \ag/nav room off|list\ax - autonomous moves (escapes, seek, lure) stay inside the active room while you're in it");
 	WriteChatf(PLUGIN_MSG "  Navigation option \aynoavoid\ax ignores hazards for one command.");
 }
 
@@ -2343,6 +2914,13 @@ bool HazardManager::HandleCommand(const char* line)
 			int id = AddTrigger(trigger);
 			SPDLOG_INFO("Added hazard trigger {}: {}", id, DescribeTrigger(trigger));
 
+			if (trigger.action == HazardTriggerAction::Lure)
+			{
+				if (!trigger.UsesMe())
+					SPDLOG_INFO("Tip: put {{me}} in the text (e.g. \"#*#{{me}}#*#\") so only the character the emote names reacts");
+				return true;
+			}
+
 			bool avoids = false, seeks = false;
 			for (const HazardRule& rule : m_rules)
 			{
@@ -2396,6 +2974,12 @@ bool HazardManager::HandleCommand(const char* line)
 		return true;
 	}
 
+	if (!_stricmp(cmd, "room") || !_stricmp(cmd, "rooms"))
+		return HandleRoomCommand(sub, mutableLine);
+
+	if (!_stricmp(cmd, "lure"))
+		return HandleLureCommand(sub, mutableLine);
+
 	if (!_stricmp(cmd, "hazard") || !_stricmp(cmd, "hazards"))
 	{
 		bool value = false;
@@ -2436,6 +3020,7 @@ bool HazardManager::HandleCommand(const char* line)
 			settings.hazard_show_map = value;
 			nav::SaveSettings(false);
 			m_mapVersion = 0;
+			m_roomMapDirty = true;
 			UpdateVisuals();
 			return true;
 		}
@@ -2479,6 +3064,7 @@ void HazardManager::DebugUI()
 	if (ImGui::Checkbox("Show on map", &settings.hazard_show_map))
 	{
 		m_mapVersion = 0;
+		m_roomMapDirty = true;
 		changed = true;
 	}
 
@@ -2576,6 +3162,60 @@ void HazardManager::DebugUI()
 
 		if (removeTrigger)
 			RemoveTrigger(removeTrigger);
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNode("Rooms"))
+	{
+		if (m_rooms.empty())
+			ImGui::TextDisabled("No rooms. /nav room add \"<name>\", then /nav room corner \"<name>\" in each corner.");
+
+		std::string useRoom, removeRoom;
+		bool turnOff = false;
+		for (const HazardRoom& room : m_rooms)
+		{
+			ImGui::PushID(room.name.c_str());
+			bool active = mq::ci_equals(room.name, m_activeRoom);
+			if (ImGui::RadioButton("##active", active))
+			{
+				if (active)
+					turnOff = true;
+				else
+					useRoom = room.name;
+			}
+			ImGui::SameLine();
+			if (ImGui::SmallButton("Remove"))
+				removeRoom = room.name;
+			ImGui::SameLine();
+			ImGui::Text("%s: %d corner(s)%s", room.name.c_str(), static_cast<int>(room.corners.size()),
+				room.corners.size() < 3 ? " (needs 3)" : "");
+			ImGui::PopID();
+		}
+
+		if (turnOff)
+		{
+			m_activeRoom.clear();
+			RoomsChanged();
+		}
+		else if (!useRoom.empty())
+		{
+			m_activeRoom = useRoom;
+			RoomsChanged();
+		}
+		if (!removeRoom.empty())
+		{
+			m_rooms.erase(std::remove_if(m_rooms.begin(), m_rooms.end(),
+				[&](const HazardRoom& r) { return r.name == removeRoom; }), m_rooms.end());
+			if (mq::ci_equals(removeRoom, m_activeRoom))
+				m_activeRoom.clear();
+			RoomsChanged();
+		}
+
+		if (m_activeOutline)
+		{
+			ImGui::TextDisabled(GetMoveBoundary() ? "You're inside the active room: autonomous moves stay in it."
+				: "You're outside the active room: it doesn't limit moves until you're in it.");
+		}
 		ImGui::TreePop();
 	}
 

@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #define DEBUG_NAVIGATION_LINES 1
 
@@ -71,6 +72,9 @@ private:
 	int m_searchRadius = 0;            // 0 = no radius restriction
 	glm::vec3 m_searchOrigin{ 0.f };   // navmesh coordinates
 
+	// room boundary (/nav room): only polygons overlapping it; points are (EQ X, EQ Y). null = none
+	std::shared_ptr<const std::vector<glm::vec2>> m_boundary;
+
 	// hazards (null = none)
 	std::shared_ptr<const HazardSnapshot> m_hazards;
 	uint64_t m_demotedMask = 0;        // hazards the path starts inside: passable, but expensive
@@ -86,6 +90,7 @@ private:
 	float m_maxSafeDrop = 20.f;
 
 	bool IsPolyWithinRadius(const dtMeshTile* tile, const dtPoly* poly) const;
+	bool IsPolyInBoundary(const dtMeshTile* tile, const dtPoly* poly) const;
 
 public:
 	// may this ledge-drop link be taken under the current drop rules?
@@ -102,6 +107,7 @@ public:
 
 	void SetSearchRadius(int radius) { m_searchRadius = radius; }
 	void SetSearchOrigin(const glm::vec3& pos) { m_searchOrigin = pos; }
+	void SetBoundary(std::shared_ptr<const std::vector<glm::vec2>> boundary) { m_boundary = std::move(boundary); }
 
 	void SetHazards(std::shared_ptr<const HazardSnapshot> hazards, uint64_t demotedMask = 0, float insideCostMult = 1.f);
 	void SetExemptPolys(dtPolyRef start, dtPolyRef end) { m_exemptStart = start; m_exemptEnd = end; }

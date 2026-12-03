@@ -393,6 +393,7 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 	{
 		m_filter.SetSearchOrigin(m_destinationInfo->searchOrigin);
 		m_filter.SetSearchRadius(m_destinationInfo->searchRadius);
+		m_filter.SetBoundary(m_destinationInfo->boundary);
 	}
 
 	// Hazards. The start lookup ignores them so the player can always be located, even while standing
@@ -1223,6 +1224,9 @@ bool NavPathFilter::passFilter(const dtPolyRef ref, const dtMeshTile* tile, cons
 	if (m_searchRadius > 0 && !IsPolyWithinRadius(tile, poly))
 		return false;
 
+	if (m_boundary && !IsPolyInBoundary(tile, poly))
+		return false;
+
 	// Drop links carry the Disabled flag so older builds skip them; decide here instead of the flag check.
 	if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION && IsDropPolyArea(poly->getArea()))
 		return IsDropAllowed(tile, poly);
@@ -1319,6 +1323,33 @@ bool NavPathFilter::IsPolyWithinRadius(const dtMeshTile* tile, const dtPoly* pol
 			return true;
 	}
 	return false;
+}
+
+bool NavPathFilter::IsPolyInBoundary(const dtMeshTile* tile, const dtPoly* poly) const
+{
+	// 2D, like the radius test. A polygon passes if any part of it is inside the room: large polygons
+	// along the edge stay usable (the start position can always be found), and the mover only picks
+	// destinations inside the room itself.
+	const std::vector<glm::vec2>& room = *m_boundary;
+	if (room.size() < 3)
+		return true;
+
+	std::vector<glm::vec2> verts;
+	verts.reserve(poly->vertCount);
+	for (int i = 0; i < poly->vertCount; ++i)
+	{
+		const float* v = &tile->verts[poly->verts[i] * 3];
+		verts.emplace_back(v[0], v[2]);
+	}
+
+	// Off-mesh connections are a line between two points: both ends must be inside
+	if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION || verts.size() < 3)
+	{
+		return std::all_of(verts.begin(), verts.end(),
+			[&](const glm::vec2& v) { return hazard::PointInPolygon(v, room); });
+	}
+
+	return hazard::PolygonsOverlap(verts, room);
 }
 
 //----------------------------------------------------------------------------
