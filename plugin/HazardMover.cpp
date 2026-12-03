@@ -76,8 +76,9 @@ const char* CwtnPluginName(const std::string& classCode)
 
 enum class CwtnPauseState { Running, Paused, Unknown };
 
-// ${CWTN.Paused} is assumed, not documented. Anything but TRUE/FALSE (no such TLO: "NULL") is unknown,
-// and then we don't touch the plugin: pausing and resuming it could un-pause a plugin the player paused.
+// The CWTN class plugins register the CWTN TLO; ${CWTN.Paused} is TRUE/FALSE. Anything else (the TLO isn't
+// registered yet: "NULL") is unknown, and then we don't touch the plugin: pausing and resuming it could
+// un-pause a plugin the player paused.
 CwtnPauseState GetCwtnPauseState()
 {
 	char buffer[MAX_STRING] = "${CWTN.Paused}";
@@ -1215,7 +1216,7 @@ void HazardMover::RunStartCommands()
 			case CwtnPauseState::Unknown:
 				if (!m_warnedCwtnUnknown)
 				{
-					SPDLOG_WARN("Hazard autonomy: can't tell whether {} is paused (${{CWTN.Paused}} isn't TRUE/FALSE), so it isn't paused during hazard moves",
+					SPDLOG_WARN("Hazard autonomy: {} is loaded but ${{CWTN.Paused}} isn't TRUE/FALSE, so it isn't paused during hazard moves (/nav hazard cwtn off hides this)",
 						pluginName);
 					m_warnedCwtnUnknown = true;
 				}

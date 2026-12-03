@@ -106,6 +106,8 @@ Avoid rules always take priority:
 
 Everything that calculates a path: `/nav` commands from you, macros or Lua, navigation started by other plugins, and the path length / reachability checks other plugins use (`${Navigation.PathLength}`, `${Navigation.PathExists}`, and the plugin API). For example, MQ2AFNuke's puller won't pick a mob that can only be reached by walking through a hazard.
 
+`/nav hazard pathing off` turns this off for everything at once: routes ignore hazards, while the rings, the inside/distance checks and autonomy keep working.
+
 Add `noavoid` to a single command to ignore hazards for it:
 
 ```eqcommand
@@ -122,6 +124,8 @@ Navigating to a spot inside a hazard (including the hazard spawn itself) fails, 
 
 works with `hard=40`; `dist=10` does not.
 
+The line-of-sight check that goes with `distance=` ignores hazards: a ring between you and the target doesn't block sight, so nav stops as soon as you're in range and can see it.
+
 ### When a hazard blocks an active path
 
 Nav repaths whenever a hazard is added, moves or disappears. If a moving hazard cuts off the only way while you're walking, navigation stops and reports *Navigation stopped: …*. Other plugins see `NavCanceled` (as for any stopped command) followed by `NavFailed`. You stand still rather than walk through it.
@@ -132,7 +136,7 @@ With autonomy on (`/nav hazard on`, saved per zone), MQ2Nav reacts to hazards ev
 
 1. You end up inside a hazard's hard radius (rules with `inside=flee` only).
 2. Nav waits a random reaction time, 250 to 1200 ms by default, like a player noticing.
-3. It picks an escape point. It samples spots around the hazard between the hard and soft radius, keeps the ones that are on the mesh, on your floor and outside every hazard, and scores them by path length, distance from other hazards and a random term. The spot is different nearly every time.
+3. It picks an escape point. It samples spots around the hazard between the hard and soft radius, keeps the ones that are on the mesh, on your floor and outside every hazard, and scores them by path length, distance from other hazards and a random term. The spot is different nearly every time. If the rule has a [return point](#return-points), it samples around that point instead.
 4. While it moves you, anything else that steers you is paused (below), then resumed when you arrive.
 5. If you were navigating somewhere, that command is re-issued from where you are. If its target despawned in the meantime, it isn't.
 
@@ -178,7 +182,7 @@ It never fights you:
 |---|---|---|
 | Extra start commands | `/squelch /stick off;/squelch /moveto off;/squelch /afollow off` | Run when the move starts |
 | Pause the running macro | on | `/mqpause on`, then `/mqpause off` (only if a macro is running and wasn't already paused) |
-| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` is FALSE |
+| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` is FALSE. Toggle with `/nav hazard cwtn on|off`. |
 | Extra end commands | (none) | Run when the move ends |
 
 `{class}` is your three-letter class code in lower case (`war`, `enc`, ...). Commands are `;`-separated. Edit them in the Tools tab or with `/nav ini`.
@@ -186,8 +190,8 @@ It never fights you:
 !!! note "Stick and follow are not turned back on"
     Nav can't know who you were sticking to or following, so it only turns them off. Plugins like MQ2AFNuke re-stick on their own. For plain follow setups, put the command in *Extra end commands*, e.g. `/afollow spawn Leadername`.
 
-!!! warning "CWTN plugins"
-    The pause syntax (`/brd`, `/clr`, `/enc ... pause on|off`) matches the CWTN command references on RedGuides. The `${CWTN.Paused}` check isn't documented anywhere. If it doesn't return TRUE or FALSE, nav can't tell whether you paused the plugin yourself, so it leaves the plugin alone (and warns once) rather than risk un-pausing it after the move. Adjust `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if your plugin differs.
+!!! note "CWTN plugins"
+    The CWTN class plugins provide the `CWTN` TLO, and nav reads `${CWTN.Paused}` before the move. If you paused the plugin yourself, nav leaves it paused and doesn't resume it afterwards. If `${CWTN.Paused}` isn't TRUE or FALSE (for example, the TLO isn't there yet), nav can't tell, so it leaves the plugin alone and warns once. The pause commands (`/brd`, `/clr`, `/enc ... pause on|off`) match the CWTN command references on RedGuides; change `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if yours differ, or turn the whole thing off with `/nav hazard cwtn off`.
 
 **MQ2AFNuke** and **MQ2Heals** recognise autonomous moves directly. While one is in progress they don't pull, stick, chase, navigate or start casts. They pick up where they left off afterwards.
 
@@ -281,7 +285,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
     | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
     | `HazardPauseMacro` | 1 | `/mqpause` a running macro during the move |
-    | `HazardPauseCWTN` | 1 | Pause the CWTN class plugin during the move |
+    | `HazardPauseCWTN` | 1 | Pause the CWTN class plugin during the move (`/nav hazard cwtn on|off`) |
     | `HazardCWTNPauseCommand` | `/{class} pause on` | |
     | `HazardCWTNResumeCommand` | `/{class} pause off` | |
     | `HazardMoveStartCommands` | stick/moveto/afollow off | `;`-separated |

@@ -10,7 +10,7 @@ Unreleased
 Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] [soft=<n>] [arc=...] [type=...]`. Every path, including path length and reachability queries from other plugins, routes around hazards: never inside the hard radius, preferably outside the soft radius. Hazards are tracked as they move, despawn, or get renamed, and arcs follow the spawn's facing. Rules are saved per zone; `noavoid` ignores them for one command.
 
 **Hazard autonomy**
-`/nav hazard on` makes MQ2Nav walk you out of a hazard on its own, after a human-like reaction time and to a varied spot. A rule can name where to go instead (`return=here|group|raid|wp:<name>|spawn:<name>|"<y> <x>"`), e.g. back to camp or to the rest of the raid. Stick, follow, a running macro and the CWTN class plugin are paused while moving, and the interrupted `/nav` command resumes afterwards.
+`/nav hazard on` makes MQ2Nav walk you out of a hazard on its own, after a human-like reaction time and to a varied spot. A rule can name where to go instead (`return=here|group|raid|wp:<name>|spawn:<name>|"<y> <x>"`), e.g. back to camp or to the rest of the raid. Stick, follow, a running macro and the CWTN class plugin are paused while moving (the CWTN plugin only if `${CWTN.Paused}` says it's running; `/nav hazard cwtn off` leaves it alone), and the interrupted `/nav` command resumes afterwards.
 
 **Seek zones, ground items, heal anchors**
 `/nav seek add "<name>" radius=<n> [soft=<n>] [arc=back]`: with autonomy on, move into (and stay in) a zone around a spawn, e.g. a safe circle or behind the boss. Avoid rules always win. `type=ground` makes avoid/seek rules match ground items. MQ2Heals keeps escape spots in heal range of an emergency heal target when it can.

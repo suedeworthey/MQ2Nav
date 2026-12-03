@@ -2161,8 +2161,10 @@ void HazardManager::PrintStatus() const
 		settings.hazards_enabled ? "g" : "r", settings.hazards_enabled ? "on" : "off",
 		static_cast<int>(m_rules.size()), static_cast<int>(m_instances.size()),
 		m_version, static_cast<int>(m_lastPolyCount), m_lastBuildMs);
-	WriteChatf(PLUGIN_MSG "  Autonomy \a%s%s\ax for %s, mover %s", m_autonomy ? "g" : "r", m_autonomy ? "on" : "off",
-		GetShortZone(m_zoneId), m_mover->GetStateName());
+	WriteChatf(PLUGIN_MSG "  Autonomy \a%s%s\ax for %s, mover %s, pauses macro \a%s%s\ax, CWTN \a%s%s\ax",
+		m_autonomy ? "g" : "r", m_autonomy ? "on" : "off", GetShortZone(m_zoneId), m_mover->GetStateName(),
+		settings.hazard_pause_macro ? "g" : "r", settings.hazard_pause_macro ? "on" : "off",
+		settings.hazard_pause_cwtn ? "g" : "r", settings.hazard_pause_cwtn ? "on" : "off");
 	if (inside)
 		WriteChatf(PLUGIN_MSG "  You are \arINSIDE\ax %s", insideName.c_str());
 }
@@ -2179,6 +2181,7 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "\ag/nav seek add \"<name>\" [type=...] [radius=<n>|rampage] [soft=<n>] [arc=back|...]\ax - with autonomy on, go to and stay within radius of the spawn (not closer than soft). Also remove/list/clear/enable/disable.");
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off\ax - pause your CWTN class plugin during those moves (default on; only if ${CWTN.Paused} is FALSE)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard). Lines from players are ignored (HazardTriggerFromPlayers).");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger list\ax, \ag/nav trigger remove <id>\ax, \ag/nav trigger clear\ax, \ag/nav trigger test \"<line>\"\ax");
@@ -2434,6 +2437,14 @@ bool HazardManager::HandleCommand(const char* line)
 			nav::SaveSettings(false);
 			m_mapVersion = 0;
 			UpdateVisuals();
+			return true;
+		}
+
+		if (!_stricmp(sub, "cwtn") && ParseBool(arg, value))
+		{
+			settings.hazard_pause_cwtn = value;
+			nav::SaveSettings(false);
+			SPDLOG_INFO("Hazard moves will {}pause the CWTN class plugin", value ? "" : "not ");
 			return true;
 		}
 
