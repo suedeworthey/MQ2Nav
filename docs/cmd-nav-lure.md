@@ -38,7 +38,7 @@ Lets a mob that chases you run into an aura without you entering the aura. See [
 | `stop [after=<s>]` | Stop the running lure, now or after `<s>` seconds. A lure that is holding the mob counts as done and goes to its return point; one still waiting or leading the mob is canceled. |
 | `status` | What the lure is doing. |
 
-A new lure replaces a running one. Pressing a movement key, `/nav stop` or another navigation command cancels it.
+A new lure replaces a running one. Once it leads (or holds) the mob, pressing a movement key, `/nav stop`, `/nav pause` or another navigation command cancels it, even while you stand still. While it waits for the mob, only a movement key or `/nav lure stop` does: macros send `/nav stop` freely.
 
 ## Examples
 

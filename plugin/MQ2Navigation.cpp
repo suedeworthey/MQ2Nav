@@ -484,7 +484,7 @@ public:
 
 	//============================================================================
 
-	void DispatchObserverEvent(nav::NavObserverEvent event, nav::NavCommandState* state)
+	void DispatchObserverEvent(nav::NavObserverEvent event, const nav::NavCommandState* state)
 	{
 		for (const ObserverRecord& record : observerRecords)
 		{
@@ -929,7 +929,11 @@ void MQ2NavigationPlugin::Command_Navigate(std::string_view line)
 	{
 		if (!m_isActive)
 		{
-			SPDLOG_WARN("Navigation must be active to pause");
+			// a lure leading or holding its mob may be standing still, with no path to pause: pausing ends it
+			if (HazardManager* hazards = Get<HazardManager>(); hazards && hazards->IsLureActive() && hazards->IsHazardMoveActive())
+				hazards->CancelLure("navigation was paused");
+			else
+				SPDLOG_WARN("Navigation must be active to pause");
 			return;
 		}
 
@@ -942,7 +946,14 @@ void MQ2NavigationPlugin::Command_Navigate(std::string_view line)
 	{
 		if (m_isActive)
 		{
+			// (a lure whose path this is ends with it)
 			Stop(false);
+		}
+		else if (HazardManager* hazards = Get<HazardManager>(); hazards && hazards->IsLureActive() && hazards->IsHazardMoveActive())
+		{
+			// a lure leading or holding its mob may be standing still, with no path to stop. (A lure still
+			// waiting for its mob isn't stopped by this: macros send /nav stop freely.)
+			hazards->CancelLure("navigation was stopped");
 		}
 		else
 		{
@@ -2035,10 +2046,10 @@ void MQ2NavigationPlugin::SetPaused(bool paused)
 	s_navAPIImpl->DispatchObserverEvent(nav::NavObserverEvent::NavPauseChanged, m_currentCommandState.get());
 }
 
-void MQ2NavigationPlugin::DispatchNavEvent(nav::NavObserverEvent event)
+void MQ2NavigationPlugin::DispatchNavEvent(nav::NavObserverEvent event, const nav::NavCommandState& state)
 {
 	if (s_navAPIImpl)
-		s_navAPIImpl->DispatchObserverEvent(event, m_currentCommandState.get());
+		s_navAPIImpl->DispatchObserverEvent(event, &state);
 }
 
 void MQ2NavigationPlugin::ResetPath()

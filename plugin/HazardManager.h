@@ -81,7 +81,8 @@ struct HazardRule
 	HazardReturn returnTo;               // avoid only: where autonomy goes when escaping (return=)
 	bool sticky = true;                  // keep tracking a matched spawn even if its name/type changes
 	bool enabled = true;
-	bool transient = false;              // added through the API without persisting
+	bool transient = false;              // added through the API without persisting (or by a lure)
+	bool lure = false;                   // a lure's own (transient) rule: not cleared with the API's rules
 
 	// set while a trigger has changed mode/enabled: the values to save (and restore) instead
 	std::optional<HazardMode> savedMode;
@@ -300,6 +301,8 @@ public:
 	// End the lure now, or afterSeconds from now. A lure that is holding the mob counts as done (it goes to
 	// its return point); one still waiting or leading the mob is canceled.
 	void StopLure(float afterSeconds = 0.f, const char* why = "stopped");
+	// /nav stop or /nav pause while a lure stands still (no path to stop): cancel it, also when holding
+	void CancelLure(const char* why);
 	bool IsLureActive() const;
 
 	// When a spawn appeared (OnAddSpawn), or a default time_point if it was already there when we started.

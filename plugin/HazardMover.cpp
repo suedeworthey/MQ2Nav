@@ -27,6 +27,8 @@ using namespace std::chrono_literals;
 namespace {
 
 constexpr const char* kHazardTag = "hazard";
+// an interrupted command older than this isn't resumed
+constexpr auto kResumeMaxAge = 30s;
 
 glm::vec3 PlayerMeshPosition()
 {
@@ -128,7 +130,7 @@ void HazardMover::Shutdown()
 		// observers are promised one Finished per Started, also when MQ2Nav unloads mid-move
 		m_moveActive = false;
 		RunEndCommands();
-		g_mq2Nav->DispatchNavEvent(nav::NavObserverEvent::HazardMoveFinished);
+		DispatchMoveEvent(nav::NavObserverEvent::HazardMoveFinished);
 	}
 
 	m_endedConn.Disconnect();
@@ -141,11 +143,18 @@ void HazardMover::Shutdown()
 
 void HazardMover::OnBeginZone()
 {
-	// the move (if any) was already ended by the plugin's zone reset; drop everything else. The lure's
-	// transient rules go with the zone's rules.
+	// The lure's transient rules go with the zone's rules.
 	if (IsLureActive())
 		SPDLOG_INFO("Lure: stopped (zoning)");
 	m_lure = LureState{};
+
+	// The plugin's zone reset ended any path of ours, but a move can be open without one (a lure standing
+	// between replans or holding, or a finish still pending): close it, so the paused macro/CWTN are
+	// resumed and observers get their HazardMoveFinished.
+	if (m_moveActive)
+		FinishMove(NavEndReason::Canceled);
+	m_moveDest.reset();
+	m_finishPending = false;
 	m_resume.reset();
 	m_resumePending = false;
 	m_state = State::Idle;
@@ -255,8 +264,16 @@ void HazardMover::OnPulse()
 	}
 	const bool lureWaiting = m_lure.phase == LurePhase::Waiting;
 
-	if ((!m_enabled && !lureWaiting) || !nav::ValidIngame(true) || gZoning)
+	if (!nav::ValidIngame(true) || gZoning)
 		return;
+
+	if (!m_enabled && !lureWaiting)
+	{
+		// with autonomy off, a move it didn't start (the walk to a lure's return point) is still watched
+		if (m_state == State::Moving && m_moveActive && !m_finishPending)
+			SuperviseMove(clock::now());
+		return;
+	}
 
 	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
 	if (!mesh || !mesh->IsNavMeshLoaded())
@@ -272,7 +289,7 @@ void HazardMover::OnPulse()
 	case State::Idle:
 	{
 		// forget an interrupted command that is too old to resume sensibly
-		if (m_resume && now - m_resumeSavedAt > 30s)
+		if (m_resume && now - m_resumeSavedAt > kResumeMaxAge)
 			m_resume.reset();
 
 		if (!snapshot || now < m_suppressedUntil)
@@ -381,30 +398,8 @@ void HazardMover::OnPulse()
 			return;
 		}
 
-		// Our move must still be the active, unpaused command. Paths can also end without a reset
-		// (e.g. the path came back empty), and the player may pause it (autopause): either way, end the
-		// move so plugins waiting on IsHazardMoveActive() aren't blocked.
-		auto active = g_mq2Nav->GetActivePath();
-		bool ours = g_mq2Nav->IsActive() && active && active->GetDestinationInfo() == m_moveDest;
-		if (!ours)
-		{
-			if (!m_finishPending)
-				AbortMove(NavEndReason::Failed);
+		if (!SuperviseMove(now))
 			return;
-		}
-
-		if (g_mq2Nav->IsPaused())
-		{
-			AbortMove(NavEndReason::Canceled);
-			return;
-		}
-
-		if (now > m_moveDeadline)
-		{
-			SPDLOG_WARN("Hazard autonomy: didn't reach the escape point in time (rooted or stuck?), giving up");
-			AbortMove(NavEndReason::Failed);
-			return;
-		}
 
 		if (!snapshot || now - m_lastMoveStart <= 500ms)
 			return;
@@ -1090,6 +1085,7 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 
 	const char* verb = verbOverride ? verbOverride : seek ? "moving into" : "moving out of";
 	dest->command = fmt::format("hazard: {} '{}'", verb, hazardName);
+	m_moveCommand = dest->command;
 
 	// set before starting so the NavigationEnded for whatever we replace isn't mistaken for ours
 	m_moveDest = dest;
@@ -1131,7 +1127,7 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 		m_moveActive = true;
 		RunStartCommands();
 		SPDLOG_INFO("Hazard: {} '{}'", verb, hazardName);
-		g_mq2Nav->DispatchNavEvent(nav::NavObserverEvent::HazardMoveStarted);
+		DispatchMoveEvent(nav::NavObserverEvent::HazardMoveStarted);
 	}
 	return true;
 }
@@ -1175,7 +1171,7 @@ void HazardMover::FinishMove(NavEndReason reason)
 
 	m_moveActive = false;
 	RunEndCommands();
-	g_mq2Nav->DispatchNavEvent(nav::NavObserverEvent::HazardMoveFinished);
+	DispatchMoveEvent(nav::NavObserverEvent::HazardMoveFinished);
 
 	switch (reason)
 	{
@@ -1204,6 +1200,48 @@ void HazardMover::FinishMove(NavEndReason reason)
 	}
 }
 
+void HazardMover::DispatchMoveEvent(nav::NavObserverEvent event)
+{
+	// The nav command's own state points into its destination, which is gone by the time a move finishes
+	// (and a lure's move may have no command running at all). This one only points at our members.
+	nav::NavCommandState state{};
+	state.command = m_moveCommand;
+	state.destination = m_moveTarget;
+	state.paused = false;
+	state.type = nav::DestinationType::Location;
+	state.tag = kHazardTag;
+	g_mq2Nav->DispatchNavEvent(event, state);
+}
+
+bool HazardMover::SuperviseMove(clock::time_point now)
+{
+	// Our move must still be the active, unpaused command. Paths can also end without a reset
+	// (e.g. the path came back empty), and the player may pause it (autopause): either way, end the
+	// move so plugins waiting on IsHazardMoveActive() aren't blocked.
+	auto active = g_mq2Nav->GetActivePath();
+	bool ours = g_mq2Nav->IsActive() && active && active->GetDestinationInfo() == m_moveDest;
+	if (!ours)
+	{
+		if (!m_finishPending)
+			AbortMove(NavEndReason::Failed);
+		return false;
+	}
+
+	if (g_mq2Nav->IsPaused())
+	{
+		AbortMove(NavEndReason::Canceled);
+		return false;
+	}
+
+	if (now > m_moveDeadline)
+	{
+		SPDLOG_WARN("Hazard autonomy: didn't reach the escape point in time (rooted or stuck?), giving up");
+		AbortMove(NavEndReason::Failed);
+		return false;
+	}
+	return true;
+}
+
 void HazardMover::TryResume()
 {
 	auto resume = std::move(m_resume);
@@ -1211,6 +1249,13 @@ void HazardMover::TryResume()
 
 	if (!resume || g_mq2Nav->IsActive())
 		return; // nothing to resume, or something else is running now
+
+	// a command from long ago (e.g. before a long lure hold) isn't wanted any more
+	if (clock::now() - m_resumeSavedAt > kResumeMaxAge)
+	{
+		SPDLOG_INFO("Hazard: not resuming navigation, it was interrupted too long ago");
+		return;
+	}
 
 	// raw pointers in the saved destination may be stale by now
 	if (resume->type == nav::DestinationType::Spawn)

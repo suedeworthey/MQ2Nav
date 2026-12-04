@@ -41,7 +41,7 @@ PLUGIN_API void OnUnloadPlugin(const char* name)
 |---|---|
 | `int AddHazardRule(std::string_view spec, bool persist)` | Adds a rule. `spec` takes the same arguments as `/nav avoid add`, e.g. `"\"a swirling void\" type=untargetable hard=15 soft=25"`; start it with `seek ` for a seek rule (`"seek \"Ritual Circle\" radius=12"`). Avoid rules can carry a return point, e.g. `"\"Ritual Circle\" hard=12 return=raid"`. `persist=false` keeps it out of the INI (gone on zone change or unload). Returns the rule id, or -1 if the spec is invalid. |
 | `bool RemoveHazardRule(int ruleId)` | Removes a rule. |
-| `void ClearHazardRules()` | Removes the non-persisted rules added through the API. The user's own rules stay. |
+| `void ClearHazardRules()` | Removes the non-persisted rules added through the API. The user's own rules and a running lure's rules stay. |
 | `int GetHazardRuleCount()` | Rules in the current zone. |
 | `int GetHazardRuleSpec(int index, char* buffer, size_t size)` | Describes rule `index`; returns its id or -1. |
 | `bool IsPlayerInsideHazard()` | Inside any hard radius right now. |
@@ -67,7 +67,7 @@ Or register an observer (`RegisterNavObserver`) and handle the events:
 | Event | When |
 |---|---|
 | `NavObserverEvent::HazardMoveStarted` | MQ2Nav started moving out of a hazard. The command state's `tag` is `"hazard"`. |
-| `NavObserverEvent::HazardMoveFinished` | The move ended for any reason: arrived, canceled, failed, timed out, or replaced by another command. Exactly one follows each Started (a replan mid-move doesn't send another Started). Sent from MQ2Nav's pulse, so you may issue nav commands in the handler. |
+| `NavObserverEvent::HazardMoveFinished` | The move ended for any reason: arrived, canceled, failed, timed out, replaced by another command, or zoning. Exactly one follows each Started (a replan mid-move doesn't send another Started). Its command state describes the hazard move (`tag` is `"hazard"`), not whatever command runs now. Sent from MQ2Nav's pulse, so you may issue nav commands in the handler (except for the one sent as you zone). |
 
 Around these you'll also see the usual `NavCanceled` for an interrupted command, `NavStarted` / `NavDestinationReached` with `tag == "hazard"`, and `NavStarted` again when the interrupted command resumes.
 

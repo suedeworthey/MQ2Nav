@@ -351,6 +351,11 @@ void HazardManager::StopLure(float afterSeconds, const char* why)
 	m_mover->StopLure(why, true, afterSeconds);
 }
 
+void HazardManager::CancelLure(const char* why)
+{
+	m_mover->StopLure(why);
+}
+
 bool HazardManager::IsLureActive() const
 {
 	return m_mover->IsLureActive();
@@ -1401,7 +1406,7 @@ void HazardManager::ClearRules(bool transientOnly, const HazardMode* mode)
 		std::vector<int> ids;
 		for (const HazardRule& rule : m_rules)
 		{
-			if ((!transientOnly || rule.transient) && (!mode || rule.ConfiguredMode() == *mode))
+			if ((!transientOnly || (rule.transient && !rule.lure)) && (!mode || rule.ConfiguredMode() == *mode))
 				ids.push_back(rule.id);
 		}
 		for (int id : ids)
@@ -2507,7 +2512,7 @@ void HazardManager::PrintRules(HazardMode mode) const
 			overridden = fmt::format(" \ao[trigger: {}{}]\ax", seekNow ? "seek" : "avoid", rule.enabled ? "" : ", off");
 
 		WriteChatf(PLUGIN_MSG "  \at%d\ax: %s%s%s%s", rule.id, DescribeRule(rule).c_str(),
-			rule.enabled ? "" : " \ar[disabled]\ax", rule.transient ? " \a-w[api]\ax" : "", overridden.c_str());
+			rule.enabled ? "" : " \ar[disabled]\ax", rule.lure ? " \a-w[lure]\ax" : rule.transient ? " \a-w[api]\ax" : "", overridden.c_str());
 
 		for (const Instance& inst : m_instances)
 		{

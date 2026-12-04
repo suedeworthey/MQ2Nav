@@ -150,6 +150,11 @@ private:
 	float SeekBonus(const HazardSnapshot& snapshot, const glm::vec3& candidateMesh) const;
 	void FinishMove(NavEndReason reason);
 	void TryResume();
+	// HazardMoveStarted/Finished, with a command state of our own (the nav command's may be gone by then)
+	void DispatchMoveEvent(nav::NavObserverEvent event);
+	// the move must still be the active, unpaused command and not past its deadline; ends it otherwise.
+	// False if it ended.
+	bool SuperviseMove(clock::time_point now);
 
 	void RunStartCommands();
 	void RunEndCommands();
@@ -190,6 +195,7 @@ private:
 	bool m_moveActive = false;
 	std::string m_moveHazardName;
 	glm::vec3 m_moveTarget{ 0.f };
+	std::string m_moveCommand;             // for the observer events' command state
 	bool m_moveIsSeek = false;
 	int m_moveRuleId = 0;
 

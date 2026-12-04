@@ -264,8 +264,9 @@ public:
 	// command from a handler is not supported (defer it to the next pulse).
 	mq::Signal<const std::shared_ptr<DestinationInfo>&, NavEndReason> NavigationEnded;
 
-	// send an observer event with the current (or last) command state
-	void DispatchNavEvent(nav::NavObserverEvent event);
+	// send an observer event with the given command state (the caller keeps it, and the strings it
+	// points to, alive for the call)
+	void DispatchNavEvent(nav::NavObserverEvent event, const nav::NavCommandState& state);
 
 private:
 	void UpdateCurrentZone();

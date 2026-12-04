@@ -82,7 +82,7 @@ The client doesn't tell us how far an aura's effect reaches, so its size is conf
 | No mob or aura showed up within `wait` | stopped |
 | The mob didn't reach the aura within `timeout` (60 seconds) | stopped |
 | `/nav lure stop [after=<s>]` (by hand, from a macro, or from a [trigger](#ending-it-from-an-emote)) | stopped, or done while holding |
-| `/nav stop`, a movement key, pausing navigation, or another navigation command | stopped |
+| `/nav stop`, a movement key, pausing navigation, or another navigation command, once it leads the mob (while it waits, only `/nav lure stop` and a movement key stop it, since macros send `/nav stop` freely) | stopped |
 | Zoning | stopped |
 
 ## Holding the mob in the aura
@@ -112,7 +112,7 @@ The hold ends, as done (going to `return=` if set), when:
 | The mob has been outside the aura for 3 seconds | the event freed it ("it goes active"); nav doesn't chase it back in |
 | `/nav lure stop [after=<s>]` | e.g. from a trigger on the next emote |
 
-A new lure (the emote names you again) replaces it. A movement key, `/nav stop` or another navigation command cancel it.
+A new lure (the emote names you again) replaces it. A movement key, `/nav stop`, `/nav pause` or another navigation command cancel it, also while you stand still (no return point).
 
 ### Ending it from an emote
 

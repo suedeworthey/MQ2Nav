@@ -8,7 +8,7 @@
 
 #include <imgui/imgui.h>
 
-bool AreaTypeCombo(NavMesh* navMesh, uint8_t* areaType)
+bool AreaTypeCombo(NavMesh* navMesh, uint8_t* areaType, bool linkAreas)
 {
 	const auto& polyAreas = navMesh->GetPolyAreas();
 	int size = (int)polyAreas.size();
@@ -38,6 +38,10 @@ bool AreaTypeCombo(NavMesh* navMesh, uint8_t* areaType)
 
 		for (int i = 0; i < size; ++i)
 		{
+			// a drop area on polygons would make them impassable (it carries the Disabled flag)
+			if (!linkAreas && IsDropPolyArea(polyAreas[i]->id))
+				continue;
+
 			ImGui::PushID(i);
 
 			bool selected = selectedIndex == i;

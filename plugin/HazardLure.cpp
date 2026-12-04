@@ -96,6 +96,7 @@ bool HazardMover::StartLure(const HazardLureSpec& spec)
 		rule.pattern = spec.aura;
 		rule.hard = spec.avoid > 0.f ? spec.avoid : kHazardRadiusDefault;
 		rule.transient = true;
+		rule.lure = true;
 		lure.auraRuleId = m_manager->AddRule(rule);
 		lure.auraRuleOwned = true;
 		SPDLOG_INFO("Lure: avoiding \"{}\" (hard {}) for this zone", spec.aura,
@@ -345,6 +346,20 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 
 	if (lure.phase == LurePhase::Waiting)
 	{
+		if (now - lure.started > std::chrono::duration<float>(lure.spec.waitSeconds))
+		{
+			const bool haveAura = snapshot && FindLureAura(*snapshot) >= 0;
+			EndLure(NavEndReason::Failed, !haveAura
+				? fmt::format("no \"{}\" showed up", lure.spec.aura)
+				: fmt::format("no \"{}\" came for you", lure.spec.mob));
+			return;
+		}
+
+		// (looking for the mob walks the whole spawn list: not every frame)
+		if (now < lure.nextPlan)
+			return;
+		lure.nextPlan = now + kLurePlanInterval;
+
 		int auraIndex = snapshot ? FindLureAura(*snapshot) : -1;
 		PlayerClient* mob = FindLureMob();
 
@@ -366,17 +381,10 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 			rule.hard = std::max(1.f, lure.spec.keep * 0.5f);
 			rule.soft = std::max(rule.hard, lure.spec.keep);
 			rule.transient = true;
+			rule.lure = true;
 			lure.mobRuleId = m_manager->AddRule(rule);
 
 			SPDLOG_INFO("Lure: {} is coming for you, leading it into {}", mob->DisplayedName, aura.name);
-			return;
-		}
-
-		if (now - lure.started > std::chrono::duration<float>(lure.spec.waitSeconds))
-		{
-			EndLure(NavEndReason::Failed, auraIndex < 0
-				? fmt::format("no \"{}\" showed up", lure.spec.aura)
-				: fmt::format("no \"{}\" came for you", lure.spec.mob));
 		}
 		return;
 	}
@@ -396,6 +404,19 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 		if (active && active->GetDestinationInfo() == m_moveDest)
 		{
 			EndLure(NavEndReason::Canceled, "navigation was paused");
+			return;
+		}
+	}
+
+	// Another command started while we stood still between moves (or held): it wins. (Our own path being
+	// replaced is handled in HandleLureMoveEnded.) Before our first move, a command that was already
+	// running is simply replaced by it, and resumed afterwards.
+	if (m_moveActive && !m_finishPending && g_mq2Nav->IsActive())
+	{
+		auto active = g_mq2Nav->GetActivePath();
+		if (!active || !m_moveDest || active->GetDestinationInfo() != m_moveDest)
+		{
+			EndLure(NavEndReason::Replaced, "another navigation command took over");
 			return;
 		}
 	}

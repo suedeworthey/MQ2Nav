@@ -172,7 +172,7 @@ void OffMeshConnectionTool::handleMenu()
 		ImGui::EndDisabled();
 
 		uint8_t previousArea = m_state->m_editConnection.areaType;
-		if (AreaTypeCombo(navMesh.get(), &m_state->m_editConnection.areaType))
+		if (AreaTypeCombo(navMesh.get(), &m_state->m_editConnection.areaType, true))
 		{
 			m_state->m_modified = true;
 
