@@ -174,6 +174,8 @@ const char* HazardMover::GetStateName() const
 		return "lure: waiting";
 	if (m_lure.phase == LurePhase::Luring)
 		return "luring";
+	if (m_lure.phase == LurePhase::Holding)
+		return "lure: holding";
 
 	switch (m_state)
 	{
@@ -248,7 +250,7 @@ void HazardMover::OnPulse()
 	{
 		if (nav::ValidIngame(true) && !gZoning)
 			LurePulse(GetHazardSnapshot());
-		if (m_lure.phase == LurePhase::Luring)
+		if (m_lure.phase == LurePhase::Luring || m_lure.phase == LurePhase::Holding)
 			return;
 	}
 	const bool lureWaiting = m_lure.phase == LurePhase::Waiting;
@@ -1333,7 +1335,7 @@ void HazardMover::DebugUI()
 
 	if (IsLureActive())
 	{
-		ImGui::LabelText("Lure", "%s \"%s\" into \"%s\"", m_lure.phase == LurePhase::Waiting ? "waiting for" : "luring",
+		ImGui::LabelText("Lure", "%s \"%s\" into \"%s\"", m_lure.phase == LurePhase::Waiting ? "waiting for" : m_lure.phase == LurePhase::Holding ? "holding" : "luring",
 			m_lure.spec.mob.c_str(), m_lure.spec.aura.c_str());
 		if (ImGui::SmallButton("Stop lure"))
 			StopLure("stopped from the panel");

@@ -108,6 +108,8 @@ public:
 	void SetSearchRadius(int radius) { m_searchRadius = radius; }
 	void SetSearchOrigin(const glm::vec3& pos) { m_searchOrigin = pos; }
 	void SetBoundary(std::shared_ptr<const std::vector<glm::vec2>> boundary) { m_boundary = std::move(boundary); }
+	// the room outline, or null if there is none (or it has fewer than 3 corners)
+	const std::vector<glm::vec2>* GetBoundary() const { return m_boundary && m_boundary->size() >= 3 ? m_boundary.get() : nullptr; }
 
 	void SetHazards(std::shared_ptr<const HazardSnapshot> hazards, uint64_t demotedMask = 0, float insideCostMult = 1.f);
 	void SetExemptPolys(dtPolyRef start, dtPolyRef end) { m_exemptStart = start; m_exemptEnd = end; }
@@ -230,6 +232,15 @@ private:
 	// crossing any hard radius. Returns false if no walkable detour point was found.
 	bool TryHazardDetour(StraightPath& path, int segment, const HazardSnapshot& hazards,
 		int hazardIndex, uint64_t skipMask, const glm::vec3& extents);
+
+	// Keep a straightened path inside the room (/nav room). The corridor uses every polygon that overlaps
+	// the room, so string-pulling can cut corners outside it: pull the path again through the corridor's
+	// portals clipped to the room, then bend legs that still leave a concave room around its inner corners.
+	void KeepPathInBoundary(StraightPath& path, const dtPolyRef* polys, int numPolys, const glm::vec3& extents);
+	// the edge shared by two neighbouring corridor polygons (like dtNavMeshQuery's private getPortalPoints)
+	bool GetPortal(dtPolyRef from, dtPolyRef to, glm::vec3& left, glm::vec3& right) const;
+	// does the straight path leave the room anywhere? (off-mesh links are judged by where they land)
+	bool PathLeavesBoundary(const StraightPath& path, const std::vector<glm::vec2>& room) const;
 
 private:
 	std::shared_ptr<DestinationInfo> m_destinationInfo;

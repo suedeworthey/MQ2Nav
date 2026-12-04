@@ -111,6 +111,12 @@ struct HazardLureSpec
 	float trap = -1.f;        // the lure is done once the mob is this close to the aura's centre (-1 = the aura radius)
 	float waitSeconds = 15.f; // how long to wait for the mob and the aura to show up
 	float timeoutSeconds = 60.f;
+	// hold: once the mob is in, stand just outside the aura and let it hit you there, so it stays in
+	// (a tank). Ends when holdSeconds pass (0 = no limit), the mob or the aura is gone, the mob leaves the
+	// aura, or the lure is stopped (/nav lure stop [after=<s>], e.g. from a trigger on the next emote).
+	bool hold = false;
+	float holdSeconds = 0.f;
+	float edge = 2.f;         // while holding: how far outside the aura's radius to stand
 	HazardReturn returnTo;    // where to go afterwards (return=)
 };
 
@@ -282,12 +288,18 @@ public:
 	//------------------------------------------------------------------------
 	// lure
 
-	// parse "\"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [return=<where>]"
+	// parse "\"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>]
+	// [hold[=<s>]] [edge=<n>] [return=<where>]"
 	bool ParseLure(std::string_view args, HazardLureSpec& out, std::string& error) const;
 	std::string DescribeLure(const HazardLureSpec& spec) const;
+	// parse "stop [after=<s>]" (a trigger's or /nav lure's stop). False if args isn't a stop; true if it
+	// is, with error set when its options are bad.
+	static bool ParseLureStop(std::string_view args, float& afterSeconds, std::string& error);
 
 	bool StartLure(const HazardLureSpec& spec);
-	void StopLure();
+	// End the lure now, or afterSeconds from now. A lure that is holding the mob counts as done (it goes to
+	// its return point); one still waiting or leading the mob is canceled.
+	void StopLure(float afterSeconds = 0.f, const char* why = "stopped");
 	bool IsLureActive() const;
 
 	// When a spawn appeared (OnAddSpawn), or a default time_point if it was already there when we started.

@@ -220,6 +220,8 @@ public:
 	// both to show up, then moves the character (HazardMoveStarted/Finished as for autonomy). Replaces a
 	// running lure. Returns false if the spec is invalid or hazard pathing is off.
 	virtual bool StartLure(std::string_view spec) = 0;
+	// Like "/nav lure stop": a lure holding its mob (hold) counts as done and goes to its return point;
+	// one still waiting or leading the mob is canceled.
 	virtual void StopLure() = 0;
 	virtual bool IsLureActive() = 0;
 };

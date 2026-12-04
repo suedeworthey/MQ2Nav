@@ -42,6 +42,10 @@ constexpr float kApproachUnits = 4.f;
 constexpr auto kApproachWindow = 1500ms;
 // a mob standing still this long at the aura's edge is trapped too ("the boss falls over")
 constexpr auto kMobStillTime = 2s;
+// holding: a mob out of the aura this long has been let go (or got away); the hold is over
+constexpr auto kMobOutTime = 3s;
+// holding: how often to turn toward the mob (so its hits land in front, where they can be blocked)
+constexpr auto kFaceInterval = 1s;
 
 PlayerClient* Me()
 {
@@ -104,10 +108,21 @@ bool HazardMover::StartLure(const HazardLureSpec& spec)
 	return true;
 }
 
-void HazardMover::StopLure(const char* why)
+void HazardMover::StopLure(const char* why, bool finished, float afterSeconds)
 {
-	if (IsLureActive())
-		EndLure(NavEndReason::Canceled, why);
+	if (!IsLureActive())
+		return;
+
+	if (afterSeconds > 0.f)
+	{
+		m_lure.stopAt = clock::now() + std::chrono::duration_cast<clock::duration>(std::chrono::duration<float>(afterSeconds));
+		m_lure.stopFinished = finished;
+		m_lure.stopWhy = why;
+		SPDLOG_INFO("Lure: stopping in {:g}s", afterSeconds);
+		return;
+	}
+
+	EndLure(finished && m_lure.phase == LurePhase::Holding ? NavEndReason::Reached : NavEndReason::Canceled, why);
 }
 
 void HazardMover::EndLure(NavEndReason reason, const std::string& why)
@@ -142,7 +157,7 @@ void HazardMover::EndLure(NavEndReason reason, const std::string& why)
 
 bool HazardMover::HandleLureMoveEnded(NavEndReason reason)
 {
-	if (m_lure.phase != LurePhase::Luring)
+	if (m_lure.phase != LurePhase::Luring && m_lure.phase != LurePhase::Holding)
 		return false;
 
 	switch (reason)
@@ -199,6 +214,18 @@ void HazardMover::PrintLureStatus() const
 	PlayerClient* mob = GetSpawnByID(lure.mobSpawnId);
 	PlayerClient* me = Me();
 	float mobDist = mob && me ? glm::distance(glm::vec2{ mob->X, mob->Y }, glm::vec2{ me->X, me->Y }) : -1.f;
+	const std::string stopping = lure.stopAt != clock::time_point{}
+		? fmt::format(", stopping in {:.0f}s", std::max(0.f, std::chrono::duration<float>(lure.stopAt - clock::now()).count()))
+		: std::string();
+	if (lure.phase == LurePhase::Holding)
+	{
+		const float held = std::chrono::duration<float>(clock::now() - lure.holdingSince).count();
+		WriteChatf(PLUGIN_MSG "Lure: holding \ag%s\ax in \ag%s\ax, mob %.0f away, %.0fs%s%s",
+			mob ? mob->DisplayedName : lure.spec.mob.c_str(), lure.spec.aura.c_str(), mobDist, held,
+			lure.spec.holdSeconds > 0.f ? fmt::format(" of {:g}s", lure.spec.holdSeconds).c_str() : " (until stopped or gone)",
+			stopping.c_str());
+		return;
+	}
 	WriteChatf(PLUGIN_MSG "Lure: leading \ag%s\ax into \ag%s\ax, mob %.0f away, %.0fs of %.0fs",
 		mob ? mob->DisplayedName : lure.spec.mob.c_str(), lure.spec.aura.c_str(), mobDist,
 		std::chrono::duration<float>(clock::now() - lure.luringSince).count(), lure.spec.timeoutSeconds);
@@ -301,6 +328,14 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 	LureState& lure = m_lure;
 	const clock::time_point now = clock::now();
 
+	// /nav lure stop after=<s>
+	if (lure.stopAt != clock::time_point{} && now >= lure.stopAt)
+	{
+		const std::string why = lure.stopWhy;
+		StopLure(why.c_str(), lure.stopFinished);
+		return;
+	}
+
 	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
 	if (!mesh || !mesh->IsNavMeshLoaded())
 	{
@@ -346,8 +381,9 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 		return;
 	}
 
-	// luring
-	if (now - lure.luringSince > std::chrono::duration<float>(lure.spec.timeoutSeconds))
+	// luring or holding
+	const bool holding = lure.phase == LurePhase::Holding;
+	if (!holding && now - lure.luringSince > std::chrono::duration<float>(lure.spec.timeoutSeconds))
 	{
 		EndLure(NavEndReason::Failed, fmt::format("the mob didn't reach the aura within {:g}s", lure.spec.timeoutSeconds));
 		return;
@@ -386,7 +422,8 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 	}
 	if (auraIndex < 0)
 	{
-		EndLure(NavEndReason::Failed, "the aura is gone");
+		// while holding, the aura going away is how many holds end
+		EndLure(holding ? NavEndReason::Reached : NavEndReason::Failed, "the aura is gone");
 		return;
 	}
 
@@ -394,10 +431,46 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 	const glm::vec2 mob2{ mob->X, mob->Y };
 	const float trap = lure.spec.trap > 0.f ? lure.spec.trap : aura.hardRadius;
 	const float mobToAura = glm::distance(mob2, aura.shape.center);
+	// "at the aura": in it, or right at its edge (partly in)
+	const float edgeTolerance = std::max(5.f, aura.hardRadius * 0.25f);
+
+	if (holding)
+	{
+		if (lure.spec.holdSeconds > 0.f && now - lure.holdingSince >= std::chrono::duration<float>(lure.spec.holdSeconds))
+		{
+			EndLure(NavEndReason::Reached, fmt::format("held {} for {:g}s", mob->DisplayedName, lure.spec.holdSeconds));
+			return;
+		}
+
+		// it got out (freed by the event, or we lost it): the hold is over, don't chase it back in
+		if (mobToAura > aura.hardRadius + edgeTolerance)
+		{
+			if (lure.mobOutSince == clock::time_point{})
+				lure.mobOutSince = now;
+			else if (now - lure.mobOutSince >= kMobOutTime)
+			{
+				EndLure(NavEndReason::Reached, fmt::format("{} left {}", mob->DisplayedName, aura.name));
+				return;
+			}
+		}
+		else
+		{
+			lure.mobOutSince = {};
+		}
+
+		if (now < lure.nextPlan)
+			return;
+		lure.nextPlan = now + kLurePlanInterval;
+		PlanHold(*snapshot, auraIndex, mob);
+		return;
+	}
 
 	if (mobToAura <= trap)
 	{
-		EndLure(NavEndReason::Reached, fmt::format("{} is in {}", mob->DisplayedName, aura.name));
+		if (lure.spec.hold)
+			StartHold(mob, aura, "is in");
+		else
+			EndLure(NavEndReason::Reached, fmt::format("{} is in {}", mob->DisplayedName, aura.name));
 		return;
 	}
 
@@ -409,9 +482,12 @@ void HazardMover::LurePulse(const std::shared_ptr<const HazardSnapshot>& snapsho
 		lure.mobMoved = true;
 	}
 	else if (lure.mobMoved && now - lure.mobStillSince >= kMobStillTime
-		&& mobToAura <= aura.hardRadius + std::max(5.f, aura.hardRadius * 0.25f))
+		&& mobToAura <= aura.hardRadius + edgeTolerance)
 	{
-		EndLure(NavEndReason::Reached, fmt::format("{} stopped at {}", mob->DisplayedName, aura.name));
+		if (lure.spec.hold)
+			StartHold(mob, aura, "stopped at");
+		else
+			EndLure(NavEndReason::Reached, fmt::format("{} stopped at {}", mob->DisplayedName, aura.name));
 		return;
 	}
 
@@ -592,6 +668,189 @@ bool HazardMover::PlanLure(const HazardSnapshot& snapshot, int auraIndex, Player
 
 	const std::string label = fmt::format("{} into {}", mob->DisplayedName, aura.name);
 	if (!BeginMove(best->eqPos, label, false, lure.auraRuleId, bestLength, "luring", true))
+	{
+		lure.haveTarget = false;
+		return false;
+	}
+
+	lure.haveTarget = true;
+	lure.target = best->eqPos;
+	return true;
+}
+
+//----------------------------------------------------------------------------
+// hold: a tank stands just outside the aura and lets the mob hit it from inside
+
+void HazardMover::StartHold(PlayerClient* mob, const HazardEntry& aura, const std::string& how)
+{
+	LureState& lure = m_lure;
+	const clock::time_point now = clock::now();
+	lure.phase = LurePhase::Holding;
+	lure.holdingSince = now;
+	lure.mobOutSince = {};
+	lure.nextPlan = now;
+	lure.nextFace = now;
+	lure.haveTarget = false;
+	lure.lastProblem.clear();
+
+	// it is meant to reach us now: drop the ring that kept our paths away from it
+	if (lure.mobRuleId)
+	{
+		m_manager->RemoveRule(lure.mobRuleId);
+		lure.mobRuleId = 0;
+	}
+
+	SPDLOG_INFO("Lure: {} {} {}, holding it there{}", mob->DisplayedName, how, aura.name,
+		lure.spec.holdSeconds > 0.f ? fmt::format(" for {:g}s", lure.spec.holdSeconds) : std::string());
+}
+
+bool HazardMover::PlanHold(const HazardSnapshot& snapshot, int auraIndex, PlayerClient* mob)
+{
+	auto& settings = nav::GetSettings();
+	NavMesh* mesh = g_mq2Nav->Get<NavMesh>();
+	std::shared_ptr<dtNavMeshQuery> query = mesh ? mesh->GetNavMeshQuery() : nullptr;
+	if (!query)
+		return false;
+
+	LureState& lure = m_lure;
+	const clock::time_point now = clock::now();
+	const HazardEntry& aura = snapshot.hazards[auraIndex];
+	const float heightExtent = settings.hazard_height_extent;
+	const glm::vec3 meshPos = MyMeshPosition();
+	const glm::vec2 me2{ meshPos.x, meshPos.z };
+	const glm::vec2 center = aura.shape.center;
+	const glm::vec2 mob2{ mob->X, mob->Y };
+	const float auraRadius = aura.hardRadius;
+	const float minRadius = auraRadius + std::max(0.25f, lure.spec.edge * 0.5f);
+	const float standRadius = std::max(auraRadius + lure.spec.edge, minRadius + 0.25f);
+
+	// Stand at the edge nearest the mob: whether it is stuck there or keeps coming for us, it ends up
+	// between us and the centre, inside the aura, as long as its reach is longer than `edge`.
+	glm::vec2 dir = mob2 - center;
+	if (glm::length(dir) < 1.f)
+		dir = me2 - center;
+	dir = glm::length(dir) > 0.01f ? glm::normalize(dir) : glm::vec2{ 0.f, 1.f };
+
+	const auto boundary = m_manager->GetMoveBoundary();
+	dtQueryFilter filter;
+	const float extents[3] = { 2.f, heightExtent, 2.f };
+
+	struct HoldCandidate
+	{
+		glm::vec3 eqPos;
+		float score;
+	};
+	std::vector<HoldCandidate> candidates;
+
+	auto consider = [&](const glm::vec2& p2, bool current)
+	{
+		if (!InsideBoundary(boundary.get(), p2))
+			return;
+
+		const float probe[3] = { p2.x, meshPos.y, p2.y };
+		float nearest[3];
+		dtPolyRef ref = 0;
+		query->findNearestPoly(probe, extents, &filter, &ref, nearest);
+		if (!ref || glm::distance(glm::vec2{ nearest[0], nearest[2] }, p2) > 2.f)
+			return;
+
+		const glm::vec3 candidateMesh{ nearest[0], nearest[1], nearest[2] };
+		const glm::vec2 c2{ candidateMesh.x, candidateMesh.z };
+		if (std::fabs(candidateMesh.y - meshPos.y) > heightExtent)
+			return; // another floor
+		const float radius = glm::distance(c2, center);
+		if (radius < minRadius)
+			return; // in (or on the line of) the aura
+		if (snapshot.FindContaining(candidateMesh, heightExtent) >= 0)
+			return; // another hazard
+
+		const float off = radius > 0.01f ? std::acos(std::clamp(glm::dot((c2 - center) / radius, dir), -1.f, 1.f)) : hazard::kPi;
+		float score = 0.3f * hazard::RadToDeg(off)                 // around the aura from the mob's side
+			+ 2.f * std::fabs(radius - standRadius)                 // off the edge
+			+ 0.1f * glm::distance(c2, me2);                        // travel
+
+		if (current)
+			score = score * 0.85f - 1.f;
+
+		candidates.push_back({ glm::vec3{ candidateMesh.x, candidateMesh.z, candidateMesh.y }, score });
+	};
+
+	static constexpr float kOffsetsDeg[] = { 0.f, 10.f, -10.f, 20.f, -20.f, 35.f, -35.f, 50.f, -50.f, 70.f, -70.f,
+		90.f, -90.f, 120.f, -120.f, 150.f, -150.f, 180.f };
+	for (float deg : kOffsetsDeg)
+		consider(center + hazard::RotateDirection(dir, hazard::DegToRad(deg)) * standRadius, false);
+	consider(me2, true);
+	if (lure.haveTarget)
+		consider(glm::vec2{ lure.target.x, lure.target.y }, true);
+
+	if (candidates.empty())
+	{
+		LureProblem("no safe spot at the aura's edge to hold the mob from (walls, room, or other hazards)");
+		return false;
+	}
+
+	std::sort(candidates.begin(), candidates.end(),
+		[](const HoldCandidate& a, const HoldCandidate& b) { return a.score < b.score; });
+
+	m_lastCandidates.clear();
+	const HoldCandidate* best = nullptr;
+	float bestTotal = FLT_MAX;
+	float bestLength = 0.f;
+	for (size_t i = 0; i < candidates.size() && i < 4; ++i)
+	{
+		const HoldCandidate& c = candidates[i];
+		const bool here = glm::distance(glm::vec2{ c.eqPos.x, c.eqPos.y }, me2) < 2.f;
+		const float length = here ? 0.f : PathLengthTo(c.eqPos);
+		if (length < 0.f)
+			continue;
+
+		const float total = c.score + 0.2f * length;
+		m_lastCandidates.push_back({ c.eqPos, length, total });
+		if (total < bestTotal)
+		{
+			best = &c;
+			bestTotal = total;
+			bestLength = length;
+		}
+	}
+
+	if (!best)
+	{
+		LureProblem("can't reach the aura's edge to hold the mob");
+		return false;
+	}
+	lure.lastProblem.clear();
+
+	const glm::vec2 best2{ best->eqPos.x, best->eqPos.y };
+	auto active = g_mq2Nav->GetActivePath();
+	const bool heading = m_moveDest && g_mq2Nav->IsActive() && active && active->GetDestinationInfo() == m_moveDest;
+
+	// already there or on the way (a move must be open, so other plugins keep out of the way)
+	if (m_moveActive
+		&& ((!heading && glm::distance(best2, me2) < 2.f)
+			|| (heading && lure.haveTarget && glm::distance(best2, glm::vec2{ lure.target.x, lure.target.y }) < 2.f)))
+	{
+		if (!heading)
+		{
+			lure.haveTarget = true;
+			lure.target = best->eqPos;
+
+			// standing: keep the mob in front (hits from behind can't be blocked or parried)
+			PlayerClient* me = Me();
+			if (me && now >= lure.nextFace)
+			{
+				lure.nextFace = now + kFaceInterval;
+				const float facing = hazard::HeadingToRadians(me->Heading);
+				const float bearing = hazard::Bearing(glm::vec2{ me->X, me->Y }, mob2);
+				if (std::fabs(hazard::WrapAngle(bearing - facing)) > hazard::DegToRad(20.f))
+					EzCommand(fmt::format("/squelch /face fast nolook id {}", mob->SpawnID).c_str());
+			}
+		}
+		return true;
+	}
+
+	const std::string label = fmt::format("{} in {}", mob->DisplayedName, aura.name);
+	if (!BeginMove(best->eqPos, label, false, lure.auraRuleId, bestLength, "holding", true))
 	{
 		lure.haveTarget = false;
 		return false;

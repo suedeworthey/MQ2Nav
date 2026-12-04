@@ -216,6 +216,99 @@ inline float DistancePointPolygon(const glm::vec2& p, const std::vector<glm::vec
 	return best;
 }
 
+// Does segment ab leave the polygon (an end outside it, or crossing or touching its outline)?
+inline bool SegmentLeavesPolygon(const glm::vec2& a, const glm::vec2& b, const std::vector<glm::vec2>& poly)
+{
+	if (poly.size() < 3)
+		return false;
+	if (!PointInPolygon(a, poly) || !PointInPolygon(b, poly))
+		return true;
+	for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+	{
+		if (SegmentsIntersect(a, b, poly[j], poly[i]))
+			return true;
+	}
+	return false;
+}
+
+// The part of segment ab inside the polygon, as parameters tMin..tMax along it (0 = a, 1 = b). For a
+// concave polygon that cuts the segment into several pieces, the range spans from the first piece to the
+// last. False if no part of it is inside.
+inline bool ClipSegmentToPolygon(const glm::vec2& a, const glm::vec2& b, const std::vector<glm::vec2>& poly,
+	float& tMin, float& tMax)
+{
+	if (poly.size() < 3)
+		return false;
+
+	auto cross = [](const glm::vec2& u, const glm::vec2& v) { return u.x * v.y - u.y * v.x; };
+	const glm::vec2 r = b - a;
+	std::vector<float> ts{ 0.f, 1.f };
+	for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+	{
+		const glm::vec2 q = poly[i] - poly[j];
+		const float denom = cross(r, q);
+		if (std::fabs(denom) < 1e-8f)
+			continue;
+		const float t = cross(poly[j] - a, q) / denom;
+		const float u = cross(poly[j] - a, r) / denom;
+		if (t > 0.f && t < 1.f && u >= 0.f && u <= 1.f)
+			ts.push_back(t);
+	}
+	std::sort(ts.begin(), ts.end());
+
+	bool found = false;
+	for (size_t i = 0; i + 1 < ts.size(); ++i)
+	{
+		if (ts[i + 1] - ts[i] < 1e-5f)
+			continue;
+		if (!PointInPolygon(a + r * ((ts[i] + ts[i + 1]) * 0.5f), poly))
+			continue;
+		if (!found)
+			tMin = ts[i];
+		tMax = ts[i + 1];
+		found = true;
+	}
+	return found;
+}
+
+// Inner corners of a concave polygon (interior angle over 180 degrees), each moved `inset` into the
+// polygon along the corner's bisector. A path that has to stay inside bends around these.
+inline std::vector<glm::vec2> PolygonInnerCorners(const std::vector<glm::vec2>& poly, float inset)
+{
+	std::vector<glm::vec2> out;
+	const size_t n = poly.size();
+	if (n < 4)
+		return out; // a triangle has none
+
+	float area2 = 0.f; // twice the signed area: > 0 counter-clockwise
+	for (size_t i = 0, j = n - 1; i < n; j = i++)
+		area2 += poly[j].x * poly[i].y - poly[i].x * poly[j].y;
+
+	for (size_t i = 0; i < n; ++i)
+	{
+		const glm::vec2& prev = poly[(i + n - 1) % n];
+		const glm::vec2& cur = poly[i];
+		const glm::vec2& next = poly[(i + 1) % n];
+		const glm::vec2 e1 = cur - prev, e2 = next - cur;
+		const float turn = e1.x * e2.y - e1.y * e2.x;
+		if (turn * area2 >= 0.f)
+			continue; // turns the same way as the outline: a convex corner
+
+		const float l1 = glm::length(prev - cur), l2 = glm::length(next - cur);
+		if (l1 < 1e-4f || l2 < 1e-4f)
+			continue;
+		glm::vec2 d = -((prev - cur) / l1 + (next - cur) / l2);
+		const float dl = glm::length(d);
+		d = dl > 1e-4f ? d / dl : glm::vec2{ -e1.y, e1.x } / l1;
+		glm::vec2 p = cur + d * inset;
+		if (!PointInPolygon(p, poly))
+			p = cur - d * inset;
+		if (PointInPolygon(p, poly))
+			out.push_back(p);
+	}
+	return out;
+}
+
 // Classify a polygon against the shape of radius r.
 // Returns true if any part of the polygon is inside the shape. fullyInside is set when the whole
 // polygon is inside (only reported for convex shapes, where all-vertices-inside implies it).

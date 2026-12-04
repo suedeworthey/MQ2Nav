@@ -680,6 +680,8 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 			// 2nd point...
 			if (path->length > 1)
 				path->cursor = 1;
+
+			KeepPathInBoundary(*path, polys.get(), numPolys, extents);
 		}
 
 		if (!hazards)
@@ -791,6 +793,18 @@ bool NavigationPath::TryHazardDetour(StraightPath& path, int segment, const Haza
 			continue;
 		}
 
+		// stay inside the room (when the segment starts and ends in it; otherwise the room is lost anyway)
+		const std::vector<glm::vec2>* room = m_filter.GetBoundary();
+		if (room && hazard::PointInPolygon(glm::vec2{ a.x, a.z }, *room) && hazard::PointInPolygon(glm::vec2{ b.x, b.z }, *room))
+		{
+			const glm::vec2 n2{ nearest.x, nearest.z };
+			if (hazard::SegmentLeavesPolygon(glm::vec2{ a.x, a.z }, n2, *room)
+				|| hazard::SegmentLeavesPolygon(n2, glm::vec2{ b.x, b.z }, *room))
+			{
+				continue;
+			}
+		}
+
 		candidates.push_back({ glm::distance(a, nearest) + glm::distance(nearest, b), nearest, ref });
 	}
 
@@ -825,6 +839,285 @@ bool NavigationPath::TryHazardDetour(StraightPath& path, int segment, const Haza
 	}
 
 	return false;
+}
+
+bool NavigationPath::GetPortal(dtPolyRef from, dtPolyRef to, glm::vec3& left, glm::vec3& right) const
+{
+	const dtMeshTile* tile = nullptr;
+	const dtPoly* poly = nullptr;
+	if (!m_navMesh || dtStatusFailed(m_navMesh->getTileAndPolyByRef(from, &tile, &poly))
+		|| poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
+	{
+		return false;
+	}
+
+	for (unsigned int i = poly->firstLink; i != DT_NULL_LINK; i = tile->links[i].next)
+	{
+		const dtLink& link = tile->links[i];
+		if (link.ref != to)
+			continue;
+
+		const float* v0 = &tile->verts[poly->verts[link.edge] * 3];
+		const float* v1 = &tile->verts[poly->verts[link.edge + 1 == poly->vertCount ? 0 : link.edge + 1] * 3];
+		const glm::vec3 a = glm::make_vec3(v0), b = glm::make_vec3(v1);
+		left = a;
+		right = b;
+
+		// at a tile border the neighbour may share only part of the edge
+		if (link.side != 0xff && (link.bmin != 0 || link.bmax != 255))
+		{
+			constexpr float s = 1.0f / 255.0f;
+			left = glm::mix(a, b, link.bmin * s);
+			right = glm::mix(a, b, link.bmax * s);
+		}
+		return true;
+	}
+	return false;
+}
+
+bool NavigationPath::PathLeavesBoundary(const StraightPath& path, const std::vector<glm::vec2>& room) const
+{
+	for (int i = 0; i + 1 < path.length; ++i)
+	{
+		const glm::vec2 a{ path.verts[i].x, path.verts[i].z };
+		const glm::vec2 b{ path.verts[i + 1].x, path.verts[i + 1].z };
+		if (path.flags[i] & DT_STRAIGHTPATH_OFFMESH_CONNECTION)
+		{
+			if (!hazard::PointInPolygon(b, room))
+				return true;
+		}
+		else if (hazard::SegmentLeavesPolygon(a, b, room))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void NavigationPath::KeepPathInBoundary(StraightPath& path, const dtPolyRef* polys, int numPolys, const glm::vec3& extents)
+{
+	const std::vector<glm::vec2>* roomPtr = m_filter.GetBoundary();
+	if (!roomPtr || path.length < 2 || numPolys < 1)
+		return;
+	const std::vector<glm::vec2>& room = *roomPtr;
+
+	// only when we start inside (the mover only sets a room then) and the path actually leaves it
+	auto xz = [](const glm::vec3& v) { return glm::vec2{ v.x, v.z }; };
+	if (!hazard::PointInPolygon(xz(path.verts[0]), room) || !PathLeavesBoundary(path, room))
+		return;
+
+	bool hasLinks = false;
+	for (int i = 0; i < path.length; ++i)
+		hasLinks |= (path.flags[i] & DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0;
+
+	// 1. String-pull through the corridor's portals, each clipped to the part inside the room (and kept a
+	//    little off the room's line). The funnel can then only bend at points inside the room; in a room
+	//    without inner corners the whole path stays inside. Off-mesh links would need splitting the corridor;
+	//    they're rare inside a room, so such paths skip this step.
+	if (!hasLinks && numPolys > 1)
+	{
+		const int nportals = numPolys + 1;
+		std::vector<glm::vec3> lefts, rights;
+		std::vector<dtPolyRef> refs;
+		lefts.reserve(nportals);
+		rights.reserve(nportals);
+		refs.reserve(nportals);
+
+		const glm::vec3 start = path.verts[0];
+		const glm::vec3 end = path.verts[path.length - 1];
+		lefts.push_back(start);
+		rights.push_back(start);
+		refs.push_back(polys[0]);
+
+		bool ok = true;
+		for (int i = 0; i + 1 < numPolys; ++i)
+		{
+			glm::vec3 l, r;
+			if (!GetPortal(polys[i], polys[i + 1], l, r))
+			{
+				ok = false;
+				break;
+			}
+
+			float t0 = 0.f, t1 = 1.f;
+			if (hazard::ClipSegmentToPolygon(xz(l), xz(r), room, t0, t1))
+			{
+				const float len = glm::distance(xz(l), xz(r));
+				if (len > 0.01f)
+				{
+					const float inset = std::min(1.f, (t1 - t0) * len * 0.25f) / len;
+					if (t0 > 0.f) t0 += inset;
+					if (t1 < 1.f) t1 -= inset;
+				}
+				const glm::vec3 nl = glm::mix(l, r, t0), nr = glm::mix(l, r, t1);
+				l = nl;
+				r = nr;
+			}
+			lefts.push_back(l);
+			rights.push_back(r);
+			refs.push_back(polys[i + 1]);
+		}
+		lefts.push_back(end);
+		rights.push_back(end);
+		refs.push_back(polys[numPolys - 1]);
+
+		if (ok)
+		{
+			// the "simple stupid funnel", with Detour's left/right convention (as in findStraightPath)
+			std::vector<glm::vec3> pts{ start };
+			std::vector<dtPolyRef> ptRefs{ polys[0] };
+			glm::vec3 apex = start, portalLeft = start, portalRight = start;
+			int apexIndex = 0, leftIndex = 0, rightIndex = 0;
+			const int maxPts = path.GetAllocatedSize() - 1;
+
+			for (int i = 1; i < nportals && static_cast<int>(pts.size()) < maxPts; ++i)
+			{
+				const glm::vec3& left = lefts[i];
+				const glm::vec3& right = rights[i];
+
+				if (dtTriArea2D(glm::value_ptr(apex), glm::value_ptr(portalRight), glm::value_ptr(right)) <= 0.f)
+				{
+					if (dtVequal(glm::value_ptr(apex), glm::value_ptr(portalRight))
+						|| dtTriArea2D(glm::value_ptr(apex), glm::value_ptr(portalLeft), glm::value_ptr(right)) > 0.f)
+					{
+						portalRight = right;
+						rightIndex = i;
+					}
+					else
+					{
+						// right over left: the left point is a corner
+						apex = portalLeft;
+						apexIndex = leftIndex;
+						pts.push_back(apex);
+						ptRefs.push_back(refs[apexIndex]);
+						portalLeft = portalRight = apex;
+						leftIndex = rightIndex = apexIndex;
+						i = apexIndex;
+						continue;
+					}
+				}
+
+				if (dtTriArea2D(glm::value_ptr(apex), glm::value_ptr(portalLeft), glm::value_ptr(left)) >= 0.f)
+				{
+					if (dtVequal(glm::value_ptr(apex), glm::value_ptr(portalLeft))
+						|| dtTriArea2D(glm::value_ptr(apex), glm::value_ptr(portalRight), glm::value_ptr(left)) < 0.f)
+					{
+						portalLeft = left;
+						leftIndex = i;
+					}
+					else
+					{
+						apex = portalRight;
+						apexIndex = rightIndex;
+						pts.push_back(apex);
+						ptRefs.push_back(refs[apexIndex]);
+						portalLeft = portalRight = apex;
+						leftIndex = rightIndex = apexIndex;
+						i = apexIndex;
+						continue;
+					}
+				}
+			}
+
+			if (!dtVequal(glm::value_ptr(pts.back()), glm::value_ptr(end)))
+			{
+				pts.push_back(end);
+				ptRefs.push_back(polys[numPolys - 1]);
+			}
+
+			if (pts.size() >= 2 && static_cast<int>(pts.size()) <= path.GetAllocatedSize())
+			{
+				path.length = static_cast<int>(pts.size());
+				for (int i = 0; i < path.length; ++i)
+				{
+					path.verts[i] = pts[i];
+					path.polys[i] = ptRefs[i];
+					path.flags[i] = 0;
+				}
+				path.flags[0] = DT_STRAIGHTPATH_START;
+				path.flags[path.length - 1] = DT_STRAIGHTPATH_END;
+				path.cursor = 1;
+			}
+		}
+	}
+
+	// 2. A concave room (an L, a T, a cross) can still be cut across inside a single
+	//    large polygon. Bend each leg that leaves the room around the room's inner corners.
+	const std::vector<glm::vec2> corners = hazard::PolygonInnerCorners(room, 1.5f);
+	if (!corners.empty())
+	{
+		auto walkable = [&](dtPolyRef fromRef, const glm::vec3& from, const glm::vec3& to)
+		{
+			dtRaycastHit hit;
+			std::memset(&hit, 0, sizeof(hit));
+			dtStatus status = m_query->raycast(fromRef, glm::value_ptr(from), glm::value_ptr(to), &m_filter, 0, &hit);
+			return dtStatusSucceed(status) && hit.t == FLT_MAX;
+		};
+
+		int i = 0;
+		for (int guard = 0; i + 1 < path.length && guard < 64; ++guard)
+		{
+			const glm::vec3 a = path.verts[i];
+			const glm::vec3 b = path.verts[i + 1];
+			if ((path.flags[i] & DT_STRAIGHTPATH_OFFMESH_CONNECTION)
+				|| !hazard::SegmentLeavesPolygon(xz(a), xz(b), room)
+				|| !hazard::PointInPolygon(xz(a), room))
+			{
+				++i;
+				continue;
+			}
+
+			// the inner corner that a can see (inside the room, on the mesh) giving the shortest way to b
+			float bestCost = FLT_MAX;
+			glm::vec3 bestPos{ 0.f };
+			dtPolyRef bestRef = 0;
+			for (const glm::vec2& c : corners)
+			{
+				if (hazard::SegmentLeavesPolygon(xz(a), c, room))
+					continue;
+
+				const glm::vec3 probe{ c.x, (a.y + b.y) * 0.5f, c.y };
+				glm::vec3 nearest;
+				dtPolyRef ref = 0;
+				m_query->findNearestPoly(glm::value_ptr(probe), glm::value_ptr(extents), &m_filter, &ref, glm::value_ptr(nearest));
+				if (!ref || glm::distance(xz(nearest), c) > 1.5f || !hazard::PointInPolygon(xz(nearest), room))
+					continue;
+				if (glm::distance(xz(nearest), xz(a)) < 0.5f || glm::distance(xz(nearest), xz(b)) < 0.5f)
+					continue;
+
+				float cost = glm::distance(a, nearest) + glm::distance(nearest, b);
+				if (hazard::SegmentLeavesPolygon(xz(nearest), xz(b), room))
+					cost += 1000.f; // needs another corner after this one
+				if (cost >= bestCost || !walkable(path.polys[i], a, nearest))
+					continue;
+
+				bestCost = cost;
+				bestPos = nearest;
+				bestRef = ref;
+			}
+
+			if (!bestRef || path.length + 1 > path.GetAllocatedSize())
+			{
+				++i;
+				continue;
+			}
+
+			for (int k = path.length; k > i + 1; --k)
+			{
+				path.verts[k] = path.verts[k - 1];
+				path.flags[k] = path.flags[k - 1];
+				path.polys[k] = path.polys[k - 1];
+			}
+			path.verts[i + 1] = bestPos;
+			path.flags[i + 1] = 0;
+			path.polys[i + 1] = bestRef;
+			++path.length;
+			++i; // a -> corner is inside; check corner -> b next
+		}
+	}
+
+	if (PathLeavesBoundary(path, room))
+		SPDLOG_DEBUG("Path still leaves room at some point (no way to keep it inside)");
 }
 
 void NavigationPath::UpdatePathProperties()

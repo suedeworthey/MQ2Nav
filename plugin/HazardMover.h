@@ -45,7 +45,9 @@ public:
 
 	// /nav lure (see HazardLure.cpp). Runs whether or not autonomy is on; replaces a running lure.
 	bool StartLure(const HazardLureSpec& spec);
-	void StopLure(const char* why);
+	// End the lure now, or afterSeconds from now. finished: a lure that is holding the mob counts as done
+	// (goes to its return point); otherwise, and while it waits or leads the mob, it's canceled.
+	void StopLure(const char* why, bool finished = false, float afterSeconds = 0.f);
 	bool IsLureActive() const { return m_lure.phase != LurePhase::None; }
 	void PrintLureStatus() const;
 
@@ -60,6 +62,7 @@ private:
 		None,
 		Waiting,    // for the mob and the aura to show up
 		Luring,     // positioning so the mob's straight line to us crosses the aura
+		Holding,    // (hold) standing just outside the aura so the mob stays in it to hit us
 	};
 
 	struct LureState
@@ -88,6 +91,16 @@ private:
 		glm::vec3 target{ 0.f };      // EQ coordinates of the spot we're going to (or standing at)
 		std::chrono::steady_clock::time_point nextPlan;
 		std::string lastProblem;      // logged once
+
+		// hold
+		std::chrono::steady_clock::time_point holdingSince;
+		std::chrono::steady_clock::time_point mobOutSince;  // the mob is outside the aura since (zero: it's in)
+		std::chrono::steady_clock::time_point nextFace;
+
+		// /nav lure stop after=<s>
+		std::chrono::steady_clock::time_point stopAt;       // zero: none
+		bool stopFinished = false;
+		std::string stopWhy;
 	};
 
 	struct Candidate
@@ -147,6 +160,8 @@ private:
 	int FindLureAura(const HazardSnapshot& snapshot);
 	PlayerClient* FindLureMob();
 	bool PlanLure(const HazardSnapshot& snapshot, int auraIndex, PlayerClient* mob);
+	void StartHold(PlayerClient* mob, const HazardEntry& aura, const std::string& how);
+	bool PlanHold(const HazardSnapshot& snapshot, int auraIndex, PlayerClient* mob);
 	void EndLure(NavEndReason reason, const std::string& why);
 	void LureProblem(const std::string& problem);    // log once until it changes
 

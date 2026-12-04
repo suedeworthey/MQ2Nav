@@ -20,7 +20,9 @@ When an emote names your character, the lure starts and:
 
 1. waits for the aura and the mob to show up (up to `wait=`, 15 seconds by default),
 2. leads the mob into the aura, always staying at least `keep` away from it and outside the aura,
-3. stops once the mob is in the aura, and goes to the return point (here: the rest of the raid).
+3. stops once the mob is in the aura (or at least partly in it), and goes to the return point (here: the rest of the raid).
+
+If the mob has to be *held* in the aura, have a tank do it with `hold`: see [Holding the mob in the aura](#holding-the-mob-in-the-aura).
 
 Replace `trap aura`, `mob_spawn` and the emote text with the real names once you know them. `{me}` stands for your character's name, so only the character the emote calls out reacts, and the whole raid can use the same setup.
 
@@ -66,17 +68,62 @@ Nav plans again from where the mob actually is, so a mob that drifts or paths a 
 
 You must stay out of the aura, so it needs an avoid rule. If there isn't one with exactly that name, the lure adds one for the rest of the zone (`avoid=` sets its hard radius, default `HazardDefaultHard`). It isn't saved. Other characters need the aura as an avoid rule too, so their own navigation never walks them into it.
 
+### The aura's size
+
+The client doesn't tell us how far an aura's effect reaches, so its size is configured: the `hard=` radius of its avoid rule (or `avoid=` on the lure when there's no rule). That radius is both what you stay out of and what counts as "in the aura" for the mob. If you're unsure, start a little larger than the visible effect: you then stand a bit further out, and the mob counts as in a bit earlier. `trap=` separates the two when they differ (see [Tuning](#tuning-for-a-new-encounter)).
+
 ## When it ends
 
 | | |
 |---|---|
-| The mob is within `trap` of the aura's centre (default: the aura's radius) | done |
-| The mob has stood still for 2 seconds at the aura's edge | done (some traps stop the mob as soon as it touches them) |
+| The mob is within `trap` of the aura's centre (default: the aura's radius) | done (or, with `hold`, the hold starts) |
+| The mob has stood still for 2 seconds at the aura's edge (partly in it) | done (or the hold starts): some traps stop the mob as soon as it touches them |
 | The mob despawns or dies | done |
 | No mob or aura showed up within `wait` | stopped |
 | The mob didn't reach the aura within `timeout` (60 seconds) | stopped |
-| `/nav lure stop`, `/nav stop`, a movement key, pausing navigation, or another navigation command | stopped |
+| `/nav lure stop [after=<s>]` (by hand, from a macro, or from a [trigger](#ending-it-from-an-emote)) | stopped, or done while holding |
+| `/nav stop`, a movement key, pausing navigation, or another navigation command | stopped |
 | Zoning | stopped |
+
+## Holding the mob in the aura
+
+Some events want the mob kept in the aura for a while, by someone standing just outside it and taking its hits. Give that character (a tank) `hold`:
+
+```eqcommand
+/nav trigger add "#*#{me}#*#" lure "mob_spawn" into "trap aura" hold return=raid
+```
+
+Once the mob is in the aura (or stopped at its edge), the lure switches from leading to holding:
+
+* The temporary avoid ring around the mob is dropped: it's meant to reach you now.
+* You stand `edge` units outside the aura's radius (default 2), at the point of the edge nearest the mob. Whether the mob is stuck in the aura, slowed, or still coming for you, it ends up between you and the centre, inside the aura, as long as its melee reach is longer than `edge`.
+* As the mob shifts, you move around the edge with it, by paths outside the aura, inside the [room](#rooms), and out of other hazards.
+* While standing, you turn to face the mob, so its hits land in front where they can be blocked and parried.
+
+Like the rest of the lure, the hold counts as an autonomous hazard move: your macro, CWTN plugin and MQ2AFNuke stay paused, so they don't stick to the mob and walk you into the aura. You stand and take the hits.
+
+The hold ends, as done (going to `return=` if set), when:
+
+| | |
+|---|---|
+| `hold=<s>` seconds have passed | `hold` alone holds with no time limit |
+| The mob despawns or dies | |
+| The aura despawns | |
+| The mob has been outside the aura for 3 seconds | the event freed it ("it goes active"); nav doesn't chase it back in |
+| `/nav lure stop [after=<s>]` | e.g. from a trigger on the next emote |
+
+A new lure (the emote names you again) replaces it. A movement key, `/nav stop` or another navigation command cancel it.
+
+### Ending it from an emote
+
+Events end holds in different ways: a timer, an emote, the mob or aura despawning, or a mix ("emote, then 10 seconds, then the mob despawns"). Despawns are handled on their own. For the rest, a trigger can stop the lure, right away or after a delay:
+
+```eqcommand
+/nav trigger add "#*#breaks free#*#" lure stop
+/nav trigger add "#*#begins to stir#*#" lure stop after=10
+```
+
+A stop trigger does nothing on characters without a running lure, so the whole raid can share it. If the mob or aura despawns before the delay runs out, the hold ends then.
 
 When it's done and has `return=`, nav goes to the return point (`here`, `"y x [z]"`, `wp:<name>`, `group`, `raid`, `spawn:<name>`, as for [hazard return points](hazards.md#return-points)). In a trigger, `return=here` means where you stood when the emote fired.
 
@@ -84,12 +131,15 @@ While the lure moves you, it counts as an autonomous hazard move: MQ2AFNuke and 
 
 ## Rooms
 
-Some rooms are a boundary you must not leave, even where the navmesh continues. A **room** is a polygon you record by standing in its corners:
+Some rooms are a boundary you must not leave, even where the navmesh continues. A **room** is a polygon you record by standing in its corners, or a circle:
 
 ```eqcommand
 /nav room add "Arena"
-/nav room corner "Arena"
+/nav room corner "Arena"                 (in each corner, in order around the room)
+/nav room circle "Round Room" 120        (a circle of radius 120 around you)
 ```
+
+Any shape works: squares, L-shapes and other odd shapes with inward corners, or circles (stored as 24 corners).
 
 While you're inside the active room, every autonomous move stays in it: lure spots, hazard escapes, return points and seek zones, and the paths to them. Ordinary `/nav` commands aren't limited, and outside the room nothing is (so you can still walk in). See [/nav room](cmd-nav-room.md).
 
@@ -101,7 +151,9 @@ While you're inside the active room, every autonomous move stays in it: lure spo
 | `avoid=<n>` | `HazardDefaultHard` | The aura's radius, used only when there's no avoid rule for it. |
 | `trap=<n>` | the aura's radius | Done once the mob is this close to the aura's centre. Also how close the mob's line has to pass to the centre to count as a good spot (half of this). |
 | `wait=<s>` | 15 | How long to wait for the mob and the aura to show up. |
-| `timeout=<s>` | 60 | Give up if the mob hasn't reached the aura by then. |
+| `timeout=<s>` | 60 | Give up if the mob hasn't reached the aura by then. Doesn't limit a hold. |
+| `hold` or `hold=<s>` | off | Once the mob is in, [hold it there](#holding-the-mob-in-the-aura) from the edge: until it or the aura is gone, it leaves, or the lure is stopped; with a number, for at most that many seconds. |
+| `edge=<n>` | 2 | While holding, stand this far outside the aura's radius. Must be less than the mob's reach. |
 | `return=<where>` | none | Where to go afterwards. |
 
 ## Tuning for a new encounter
@@ -111,6 +163,8 @@ The sizes aren't known in advance. Start generous and tighten:
 * Begin with a large avoid radius on the aura (`hard=` on its avoid rule) and `keep=30`.
 * If the mob reaches the aura's edge but nothing happens, lower `trap=` so the lure keeps backing off until the mob is deeper in.
 * If the mob gets too close before turning, raise `keep=`.
+* If the event wants the mob only partly in, the defaults already count it at the edge. If it wants the mob deep in, lower `trap=`.
+* Holding: if the mob stays out of reach of the tank, lower `edge=` (or the aura's radius if it's set too large). If the tank gets hit by the aura, raise them.
 * `/nav lure status` shows what it's doing. **Tools → Hazards** shows the spots it considered last ("Last escape candidates").
 
 !!! note

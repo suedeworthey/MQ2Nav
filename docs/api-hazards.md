@@ -51,7 +51,7 @@ PLUGIN_API void OnUnloadPlugin(const char* name)
 | `int RequestHazardAnchor(uint32_t spawnId, float radius, uint32_t ttlMs)` | *(v3)* Prefer autonomous escape spots within `radius` of a spawn for `ttlMs`. Hazards still win. Calling again for the same spawn refreshes it. Returns an anchor id. MQ2Heals uses this to stay in range of an emergency heal target. |
 | `void ClearHazardAnchor(int anchorId)` | *(v3)* Remove an anchor before it expires. |
 | `bool StartLure(std::string_view spec)` | *(v4)* Start a [lure](lure.md): `spec` takes the same arguments as `/nav lure`, e.g. `"\"mob_spawn\" into \"trap aura\" keep=30 return=raid"`. Replaces a running lure. Returns false if the spec is invalid or hazard pathing is off. |
-| `void StopLure()`, `bool IsLureActive()` | *(v4)* Stop the running lure; is one running (waiting for the mob, or leading it)? |
+| `void StopLure()`, `bool IsLureActive()` | *(v4)* Stop the running lure, like `/nav lure stop` (a lure holding its mob counts as done and goes to its return point); is one running (waiting for the mob, leading it, or holding it)? |
 
 ## Staying out of the way during autonomous moves
 
@@ -71,7 +71,7 @@ Or register an observer (`RegisterNavObserver`) and handle the events:
 
 Around these you'll also see the usual `NavCanceled` for an interrupted command, `NavStarted` / `NavDestinationReached` with `tag == "hazard"`, and `NavStarted` again when the interrupted command resumes.
 
-A [lure](lure.md) is one long hazard move: `HazardMoveStarted` when it starts leading the mob, `HazardMoveFinished` when it's over (including the walk to its return point). In between it issues many short `tag == "hazard"` navigation commands as it repositions, and stands still at times.
+A [lure](lure.md) is one long hazard move: `HazardMoveStarted` when it starts leading the mob, `HazardMoveFinished` when it's over (including any hold and the walk to its return point). During a hold the character stands at the aura's edge taking hits; don't attack-stick or move it. In between it issues many short `tag == "hazard"` navigation commands as it repositions, and stands still at times.
 
 ## NavFailed mid-path
 

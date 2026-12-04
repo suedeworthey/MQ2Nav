@@ -346,9 +346,9 @@ bool HazardManager::StartLure(const HazardLureSpec& spec)
 	return m_mover->StartLure(spec);
 }
 
-void HazardManager::StopLure()
+void HazardManager::StopLure(float afterSeconds, const char* why)
 {
-	m_mover->StopLure("stopped");
+	m_mover->StopLure(why, true, afterSeconds);
 }
 
 bool HazardManager::IsLureActive() const
@@ -1571,6 +1571,14 @@ bool HazardManager::ParseLure(std::string_view args, HazardLureSpec& out, std::s
 		else if (mq::ci_equals(key, "trap")) { if (!number(spec.trap, 0.5f, 500.f)) return false; }
 		else if (mq::ci_equals(key, "wait")) { if (!number(spec.waitSeconds, 0.f, 600.f)) return false; }
 		else if (mq::ci_equals(key, "timeout")) { if (!number(spec.timeoutSeconds, 1.f, 600.f)) return false; }
+		else if (mq::ci_equals(key, "hold"))
+		{
+			spec.hold = true;
+			spec.holdSeconds = 0.f;
+			if (!value.empty() && !number(spec.holdSeconds, 0.f, kMaxTriggerSeconds))
+				return false;
+		}
+		else if (mq::ci_equals(key, "edge")) { if (!number(spec.edge, 0.f, 50.f)) return false; }
 		else if (mq::ci_equals(key, "return"))
 		{
 			if (!ParseReturn(value, spec.returnTo, error))
@@ -1578,7 +1586,7 @@ bool HazardManager::ParseLure(std::string_view args, HazardLureSpec& out, std::s
 		}
 		else
 		{
-			error = fmt::format("unknown option '{}' (keep=, avoid=, trap=, wait=, timeout=, return=)", arg);
+			error = fmt::format("unknown option '{}' (keep=, avoid=, trap=, wait=, timeout=, hold[=], edge=, return=)", arg);
 			return false;
 		}
 	}
@@ -1595,12 +1603,56 @@ std::string HazardManager::DescribeLure(const HazardLureSpec& spec) const
 	if (spec.trap > 0.f)
 		text += fmt::format(" trap={:g}", spec.trap);
 	text += fmt::format(" wait={:g} timeout={:g}", spec.waitSeconds, spec.timeoutSeconds);
+	if (spec.hold)
+	{
+		text += spec.holdSeconds > 0.f ? fmt::format(" hold={:g}", spec.holdSeconds) : std::string(" hold");
+		text += fmt::format(" edge={:g}", spec.edge);
+	}
 	if (spec.returnTo.IsSet())
 	{
 		std::string ret = ReturnToString(spec.returnTo);
 		text += ret.find(' ') != std::string::npos ? fmt::format(" return=\"{}\"", ret) : fmt::format(" return={}", ret);
 	}
 	return text;
+}
+
+bool HazardManager::ParseLureStop(std::string_view args, float& afterSeconds, std::string& error)
+{
+	char line[MAX_STRING] = { 0 };
+	strncpy_s(line, args.data(), std::min(args.size(), sizeof(line) - 1));
+	char buffer[MAX_STRING] = { 0 };
+
+	GetArg(buffer, line, 1);
+	if (!mq::ci_equals(buffer, "stop"))
+		return false;
+
+	afterSeconds = 0.f;
+	for (int idx = 2;; ++idx)
+	{
+		GetArg(buffer, line, idx);
+		if (!buffer[0])
+			break;
+
+		std::string_view arg{ buffer };
+		if (mq::ci_starts_with(arg, "after="))
+		{
+			std::string_view value = arg.substr(6);
+			float v = GetFloatFromString(value, -1.f);
+			if (v < 0.f || v > kMaxTriggerSeconds)
+			{
+				error = fmt::format("bad after '{}' (0 to {:g} seconds)", value, kMaxTriggerSeconds);
+				return true;
+			}
+			afterSeconds = v;
+		}
+		else
+		{
+			error = fmt::format("unknown option '{}' (stop [after=<seconds>])", arg);
+			return true;
+		}
+	}
+	error.clear();
+	return true;
 }
 
 //----------------------------------------------------------------------------
@@ -1834,9 +1886,17 @@ bool HazardManager::ParseTrigger(std::string_view args, HazardTrigger& out, std:
 			error = "the lure can't contain '|'";
 			return false;
 		}
+		float after = 0.f;
 		HazardLureSpec lure;
-		if (!ParseLure(spec, lure, error))
+		if (ParseLureStop(spec, after, error))
+		{
+			if (!error.empty())
+				return false;
+		}
+		else if (!ParseLure(spec, lure, error))
+		{
 			return false;
+		}
 
 		trigger.target = spec;
 		trigger.Compile(MyChatName());
@@ -2018,6 +2078,20 @@ void HazardManager::FireTrigger(const HazardTrigger& trigger)
 	{
 		HazardLureSpec lure;
 		std::string error;
+		float after = 0.f;
+		if (ParseLureStop(trigger.target, after, error))
+		{
+			if (!error.empty())
+			{
+				SPDLOG_ERROR("Hazard trigger {}: bad lure stop ({})", trigger.id, error);
+				return;
+			}
+			if (!m_mover->IsLureActive())
+				return;
+			SPDLOG_INFO("Hazard trigger {}: lure {}", trigger.id, trigger.target);
+			StopLure(after, after > 0.f ? "the stop timer ran out" : "a trigger stopped it");
+			return;
+		}
 		if (!ParseLure(trigger.target, lure, error))
 		{
 			SPDLOG_ERROR("Hazard trigger {}: bad lure ({})", trigger.id, error);
@@ -2633,6 +2707,73 @@ bool HazardManager::HandleRoomCommand(const char* sub, char* mutableLine)
 		return true;
 	}
 
+	if (!_stricmp(sub, "circle"))
+	{
+		// a round room: 24 corners around a centre (your position, or "y x [z]")
+		constexpr const char* usage = "circle \"<name>\" <radius> [<y> <x> [<z>]]";
+		if (!needName(usage))
+			return true;
+		if (strpbrk(name, "|,"))
+		{
+			SPDLOG_ERROR("Room names can't contain '|' or ','");
+			return true;
+		}
+
+		char radiusArg[MAX_STRING] = { 0 }, y[MAX_STRING] = { 0 }, x[MAX_STRING] = { 0 }, z[MAX_STRING] = { 0 };
+		GetArg(radiusArg, mutableLine, 4);
+		GetArg(y, mutableLine, 5);
+		GetArg(x, mutableLine, 6);
+		GetArg(z, mutableLine, 7);
+		const float radius = GetFloatFromString(radiusArg, -1.f);
+		if (radius < 5.f || radius > 5000.f)
+		{
+			SPDLOG_ERROR("Usage: /nav room {} (radius 5 to 5000)", usage);
+			return true;
+		}
+
+		PlayerClient* me = pControlledPlayer ? pControlledPlayer : pLocalPlayer;
+		glm::vec3 center{ 0.f };
+		if (y[0])
+		{
+			float fy = GetFloatFromString(y, FLT_MAX), fx = GetFloatFromString(x, FLT_MAX);
+			if (fy == FLT_MAX || fx == FLT_MAX)
+			{
+				SPDLOG_ERROR("Usage: /nav room {}", usage);
+				return true;
+			}
+			center = { fx, fy, z[0] ? GetFloatFromString(z, 0.f) : (me ? me->FloorHeight : 0.f) };
+		}
+		else if (me)
+		{
+			center = { me->X, me->Y, me->FloorHeight };
+		}
+		else
+		{
+			return true;
+		}
+
+		HazardRoom* room = FindRoom(name);
+		if (!room)
+		{
+			m_rooms.push_back({ name, {} });
+			room = &m_rooms.back();
+			if (m_activeRoom.empty())
+				m_activeRoom = name;
+		}
+
+		constexpr int kSegments = 24;
+		room->corners.clear();
+		for (int i = 0; i < kSegments; ++i)
+		{
+			const glm::vec2 p = glm::vec2{ center.x, center.y } + hazard::DirectionFromAngle(hazard::kTwoPi * i / kSegments) * radius;
+			room->corners.emplace_back(p.x, p.y, center.z);
+		}
+		RoomsChanged();
+		SPDLOG_INFO("Room \"{}\": circle of radius {:g} around {:.1f}, {:.1f}{}", room->name, radius, center.y, center.x,
+			mq::ci_equals(m_activeRoom, room->name) ? " (active)" : "");
+		return true;
+	}
+
 	if (!_stricmp(sub, "undo"))
 	{
 		if (!needName("undo \"<name>\""))
@@ -2699,7 +2840,7 @@ bool HazardManager::HandleRoomCommand(const char* sub, char* mutableLine)
 		return true;
 	}
 
-	SPDLOG_ERROR("Usage: /nav room add|corner|undo|use|remove \"<name>\", /nav room off, /nav room list");
+	SPDLOG_ERROR("Usage: /nav room add|corner|circle|undo|use|remove \"<name>\", /nav room off, /nav room list");
 	return true;
 }
 
@@ -2710,8 +2851,17 @@ bool HazardManager::HandleLureCommand(const char* sub, char* mutableLine)
 {
 	if (!_stricmp(sub, "stop"))
 	{
+		float after = 0.f;
+		std::string error;
+		const char* rest = GetNextArg(mutableLine, 1);
+		ParseLureStop(rest ? rest : "stop", after, error);
+		if (!error.empty())
+		{
+			SPDLOG_ERROR("Usage: /nav lure stop [after=<seconds>] ({})", error);
+			return true;
+		}
 		if (m_mover->IsLureActive())
-			m_mover->StopLure("stopped");
+			StopLure(after, after > 0.f ? "the stop timer ran out" : "stopped");
 		else
 			SPDLOG_INFO("No lure running");
 		return true;
@@ -2729,7 +2879,7 @@ bool HazardManager::HandleLureCommand(const char* sub, char* mutableLine)
 	if (!ParseLure(rest ? rest : "", spec, error))
 	{
 		SPDLOG_ERROR("Invalid lure: {}", error);
-		SPDLOG_ERROR("Usage: /nav lure \"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [return=<where>]");
+		SPDLOG_ERROR("Usage: /nav lure \"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [hold[=<s>]] [edge=<n>] [return=<where>]");
 		return true;
 	}
 
@@ -2752,10 +2902,10 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off\ax - pause your CWTN class plugin during those moves (default on; only if ${CWTN.Paused} is FALSE)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard, {me} = your name). Lines from players are ignored (HazardTriggerFromPlayers).");
-	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" lure \"<mob>\" into \"<aura>\" [options]\ax - start a lure when the line shows up, e.g. \"#*#{me}#*#\"");
+	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" lure \"<mob>\" into \"<aura>\" [options]\ax - start a lure when the line shows up, e.g. \"#*#{me}#*#\". Action \aglure stop [after=<s>]\ax ends one.");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger list\ax, \ag/nav trigger remove <id>\ax, \ag/nav trigger clear\ax, \ag/nav trigger test \"<line>\"\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav lure \"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [return=<where>]\ax - let the mob chase you into the aura without entering it yourself. \ag/nav lure stop|status\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav room add|corner|undo|use|remove \"<name>\"\ax, \ag/nav room off|list\ax - autonomous moves (escapes, seek, lure) stay inside the active room while you're in it");
+	WriteChatf(PLUGIN_MSG "\ag/nav lure \"<mob>\" into \"<aura>\" [keep=<n>] [avoid=<n>] [trap=<n>] [wait=<s>] [timeout=<s>] [hold[=<s>]] [edge=<n>] [return=<where>]\ax - let the mob chase you into the aura without entering it yourself; hold keeps it there (a tank standing at the edge). \ag/nav lure stop [after=<s>]\ax, \ag/nav lure status\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav room add|corner|circle|undo|use|remove \"<name>\"\ax, \ag/nav room off|list\ax - autonomous moves (escapes, seek, lure) stay inside the active room while you're in it");
 	WriteChatf(PLUGIN_MSG "  Navigation option \aynoavoid\ax ignores hazards for one command.");
 }
 
@@ -2916,7 +3066,9 @@ bool HazardManager::HandleCommand(const char* line)
 
 			if (trigger.action == HazardTriggerAction::Lure)
 			{
-				if (!trigger.UsesMe())
+				float after = 0.f;
+				std::string stopError;
+				if (!trigger.UsesMe() && !ParseLureStop(trigger.target, after, stopError))
 					SPDLOG_INFO("Tip: put {{me}} in the text (e.g. \"#*#{{me}}#*#\") so only the character the emote names reacts");
 				return true;
 			}

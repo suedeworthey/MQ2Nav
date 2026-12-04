@@ -178,11 +178,12 @@ It never fights you:
 
 ### Rooms
 
-If the encounter area is a boundary you mustn't leave, record it as a **room** by standing in each corner:
+If the encounter area is a boundary you mustn't leave, record it as a **room** by standing in each corner, or as a circle:
 
 ```eqcommand
 /nav room add "Arena"
 /nav room corner "Arena"
+/nav room circle "Round Room" 120
 ```
 
 While you're inside the active room, autonomous moves (escapes, return points, seek zones and [lures](lure.md)) only go to spots inside it, by paths that stay in it. Ordinary `/nav` commands aren't limited. See [/nav room](cmd-nav-room.md).
@@ -231,6 +232,7 @@ Here the circle is normally avoided. When the first emote shows up it becomes a 
 | `enable` | Turned on, mode unchanged |
 | `disable` | Turned off: not tracked, doesn't affect paths |
 | `lure "<mob>" into "<aura>" ...` | Not a rule change: starts a [lure](lure.md) |
+| `lure stop [after=<seconds>]` | Stops the running lure, now or after a delay (e.g. ends a [hold](lure.md#holding-the-mob-in-the-aura)) |
 
 * **Matching** is case-insensitive. Without wildcards, the text only has to appear somewhere in the line. `#*#` matches anything: `"Vulak shouts#*#"` must start the line, `"#*#run!"` must end it, `"#*#the circle#*#erupts#*#"` needs both parts in that order.
 * **`{me}`** in the text stands for your character's name: `"#*#{me}#*#"` only fires on the character an emote names.
