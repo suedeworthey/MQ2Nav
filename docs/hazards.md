@@ -92,15 +92,51 @@ Some mechanics are the opposite: stand *in* something (a safe circle, behind the
 * `arc` turns with the spawn, so "behind" stays behind as he turns.
 * Being inside any one matching spawn's zone satisfies the rule.
 
-Seek zones are shown in green (pale green for the inner `soft` limit). They don't change paths at all; they only matter with **autonomy** on. After you've been outside a seek zone for half a second (`HazardSeekGraceMs`), nav moves you to a varied spot inside it, after the usual reaction time. If the zone moves or turns on the way, it picks a new spot.
+Seek zones are shown in green (pale green for the inner `soft` limit). They don't change paths at all; they only matter with **autonomy** on. When you've been outside a seek zone for the usual reaction time, nav moves you to a varied spot inside it. The reaction time counts from the moment you left (a knockback, the zone moving away), and you're never moved sooner than half a second (`HazardSeekGraceMs`) after leaving, so brushing the edge doesn't make you twitch. If the zone moves or turns on the way, it picks a new spot.
 
 * Seeking waits while any other navigation command is running. Your own `/nav`, or a plugin's, always wins, so you can still walk away from a seek zone.
 * With several seek rules whose zones don't overlap, nav stays in the one you're in. It only moves for another if a spot satisfies both.
 
-Avoid rules always take priority:
+Avoid rules take priority unless you [say otherwise](#priorities):
 
 * Nav never walks into an avoid hazard to reach a seek zone, and leaves the seek move if one lands on you.
-* When nav escapes an avoid hazard, spots that are also inside a seek zone are strongly preferred, so "stay in the aura, dodge the add" works.
+* When nav escapes an avoid hazard, spots that are also inside a seek zone come first, so "stay in the aura, dodge the add" works.
+
+### Priorities
+
+Sometimes rules can't all be kept: the only way to stay next to your enchanter is to stand in a small aura, or the way out of a deadly aura crosses a harmless one. `priority=` says which rule wins:
+
+```eqcommand
+/nav seek add "Enchantername" type=pc radius=40 priority=100
+/nav avoid add "a minor aura" hard=10 priority=50
+/nav avoid add "a deadly aura" hard=25 priority=500
+```
+
+* A priority is any number from 1 up, or `inf`: never give way. **Higher wins.**
+* Avoid rules default to `inf`, so a hazard is never entered until you give it a number. Seek rules default to 1.
+* Autonomy only moves you to a spot that is *better* than where you stand: one that breaks no rule, or else only rules of lower priority. Here it stands in the minor aura (50) if that's the only way to stay within 40 of the enchanter (100), but leaves the enchanter to get out of the deadly aura (500). With several choices, the one breaking the least important rules wins; clear spots always come first.
+* On the way, an autonomous move may cross hazards of lower priority than what it's fixing, as briefly as the path allows. Hazards with `inf` are never crossed, and your own `/nav` commands never cross any.
+* If every way out of a hazard breaks a rule of the same or higher priority, you stay in it (*staying in '…': every way out breaks a rule of the same or higher priority*) and nav looks again every second or so.
+* With several seek rules, the one with the highest priority is gone to first, and you only leave one seek zone for another if the other has a higher priority (or a spot satisfies both).
+
+Change a rule's priority with `/nav avoid priority <id|"name"> <n|inf|default>` (`/nav seek priority` for seek rules).
+
+### One rule per spawn, and look-alike spawns
+
+A spawn is tracked by at most **one avoid rule and one seek rule**: the newest rule that matches it. If you add a second avoid rule that also matches a PC, the new one replaces the old one for that PC; the rings don't stack. (An avoid rule on a boss's front and a seek rule behind it still work together.) Adding a rule with the same name, type and race as an existing one replaces that rule, keeping its id.
+
+Some encounters use spawns with the same name that must be treated differently, e.g. a red aura to avoid and a green one to stand in. `race=<id>` only matches spawns of that race:
+
+```eqcommand
+/nav avoid add "Swirling Aura" race=127 hard=15
+/nav seek add "Swirling Aura" race=128 radius=10
+```
+
+`/nav avoid list` and `/nav seek list` show the race of every spawn they track, so you can see whether the two kinds differ by race. (If they share a race too, tell us what does differ, e.g. size or texture.)
+
+### Overlapping hazards
+
+When you're inside several hazards at once (a big aura around a small one, or two spawns standing together), escape spots are looked for around each of them, so the way out of the inner one can be beyond the outer one.
 
 ### What respects hazards
 
@@ -135,7 +171,7 @@ Nav repaths whenever a hazard is added, moves or disappears. If a moving hazard 
 With autonomy on (`/nav hazard on`, saved per zone), MQ2Nav reacts to hazards even when no navigation command is running.
 
 1. You end up inside a hazard's hard radius (rules with `inside=flee` only).
-2. Nav waits a random reaction time, 250 to 1200 ms by default, like a player noticing.
+2. Nav waits a random reaction time, like a player noticing: 250 to 1000 ms by default, usually about half a second (three quarters of reactions fall between 0.4 and 0.7 s) and only now and then close to a full second.
 3. It picks an escape point. It samples spots around the hazard between the hard and soft radius, keeps the ones that are on the mesh, on your floor and outside every hazard, and scores them by path length, distance from other hazards and a random term. The spot is different nearly every time. If the rule has a [return point](#return-points), it samples around that point instead.
 4. While it moves you, anything else that steers you is paused (below), then resumed when you arrive.
 5. If you were navigating somewhere, that command is re-issued from where you are. If its target despawned in the meantime, it isn't.
@@ -287,7 +323,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
 === "Autonomy"
     | Key | Default | Meaning |
     |---|---|---|
-    | `HazardReactionMinMs` / `HazardReactionMaxMs` | 250 / 1200 | Random reaction time before moving |
+    | `HazardReactionMinMs` / `HazardReactionMaxMs` | 250 / 1000 | Random reaction time before moving. Most reactions land about a third of the way from min to max; a few take nearly the max. An INI still holding the old default pair 250 / 1200 is moved to 250 / 1000 |
     | `HazardRetargetMinMs` | 1500 | Minimum time between autonomous moves (being inside a hard radius overrides it) |
     | `HazardEvadeSoft` | 0 | Also move when only inside the soft radius |
     | `HazardCandidateCount` | 12 | Escape points considered |
@@ -295,7 +331,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |
     | `HazardAnchorWeight` | 1000 | How strongly spots near an anchor (heal target) are preferred |
     | `HazardReturnRadius` | 10 | How far from a rule's [return point](#return-points) the escape spot may be |
-    | `HazardSeekGraceMs` | 500 | How long you may be outside a seek zone before nav moves you back |
+    | `HazardSeekGraceMs` | 500 | Least time outside a seek zone before nav moves you back (it's part of the reaction time, not added to it) |
     | `HazardTriggerFromPlayers` | 0 | Let lines spoken by players fire [triggers](#triggers) |
     | `HazardMoveTimeoutMs` | 15000 | Give up on a move that hasn't arrived by then (plus 100 ms per unit of path, for long walks) |
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
@@ -329,7 +365,7 @@ Room1=Arena|-1250.00 830.00 12.00,-1250.00 1010.00 12.00,-1080.00 1010.00 12.00,
 ActiveRoom=Arena
 ```
 
-Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none). Trigger fields: action, target rule name (for `lure`: the lure), seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Room: name, then corners as `y x z`, comma-separated. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence, and the temporary rules a lure adds, never appear here.
+Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none), priority (optional; `default`, `inf` or a number), race (optional). Trigger fields: action, target rule name (for `lure`: the lure), seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Room: name, then corners as `y x z`, comma-separated. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence, and the temporary rules a lure adds, never appear here.
 
 ## Limits and troubleshooting
 

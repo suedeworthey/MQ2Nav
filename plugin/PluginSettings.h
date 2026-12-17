@@ -119,9 +119,10 @@ struct SettingsData
 	//------------------------------------------------------------------------
 	// hazard autonomy (/nav hazard on): getting out of hazards without a command
 
-	// random reaction time before moving, like a player noticing the hazard
+	// random reaction time before moving, like a player noticing the hazard: bunched around a third of the
+	// way from min to max, with a few slow ones (see HazardMover::ReactionDelayMs)
 	int hazard_reaction_min_ms = 250;
-	int hazard_reaction_max_ms = 1200;
+	int hazard_reaction_max_ms = 1000;
 
 	// don't start another autonomous move sooner than this after the last one (a hard breach overrides)
 	int hazard_retarget_min_ms = 1500;

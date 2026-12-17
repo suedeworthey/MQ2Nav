@@ -180,6 +180,28 @@ uint64_t HazardSnapshot::DemotableMask(const glm::vec3& meshPos, float heightExt
 	return mask;
 }
 
+uint64_t HazardSnapshot::CrossableMask(float priority, const glm::vec3& startMeshPos, float heightExtent) const
+{
+	uint64_t mask = 0;
+	if (priority <= 1.f)
+		return mask; // nothing ranks below the lowest priority
+	glm::vec2 p = To2D(startMeshPos);
+	for (size_t i = 0; i < hazards.size() && i < 63; ++i)
+	{
+		const HazardEntry& h = hazards[i];
+		if (h.mode != HazardMode::Avoid || std::isinf(h.priority) || h.priority >= priority)
+			continue;
+		if (h.inside == HazardInsideAction::Hold
+			&& std::fabs(startMeshPos.y - h.height) <= heightExtent
+			&& hazard::PointInShape(h.shape, p, h.hardRadius))
+		{
+			continue;
+		}
+		mask |= HazardBit(i);
+	}
+	return mask;
+}
+
 int HazardSnapshot::FindContaining(const glm::vec3& meshPos, float heightExtent, uint64_t skipMask) const
 {
 	glm::vec2 p = To2D(meshPos);
@@ -544,6 +566,10 @@ bool HazardManager::RuleMatches(const HazardRule& rule, PlayerClient* pSpawn) co
 	if (rule.spawnType != -1 && spawnType != rule.spawnType)
 		return false;
 
+	// race=: tells apart spawns that share a name (e.g. a red and a green aura)
+	if (rule.race >= 0 && pSpawn->GetRace() != rule.race)
+		return false;
+
 	// a dead hazard isn't one ("Lord Boss's corpse" still contains "Lord Boss"), unless type=corpse
 	if (rule.spawnType == -1 && spawnType == static_cast<int>(CORPSE))
 		return false;
@@ -553,10 +579,40 @@ bool HazardManager::RuleMatches(const HazardRule& rule, PlayerClient* pSpawn) co
 
 void HazardManager::MatchSpawn(PlayerClient* pSpawn)
 {
+	// A spawn is tracked by at most one avoid rule and one seek rule: the newest matching rule of each mode
+	// replaces older ones for it (two rules on one PC don't stack; a boss can still have an avoid rule on its
+	// front and a seek rule behind it).
+	const HazardRule* newest[2] = { nullptr, nullptr };
 	for (const HazardRule& rule : m_rules)
 	{
 		if (!RuleMatches(rule, pSpawn))
 			continue;
+		const HazardRule*& slot = newest[rule.mode == HazardMode::Seek ? 1 : 0];
+		if (!slot || rule.id > slot->id)
+			slot = &rule;
+	}
+
+	for (const HazardRule* winner : newest)
+	{
+		if (!winner)
+			continue;
+		const HazardRule& rule = *winner;
+
+		// this spawn's instances from older rules of the same mode give way
+		auto replaced = std::remove_if(m_instances.begin(), m_instances.end(), [&](const Instance& inst)
+		{
+			if (inst.ground || inst.spawnId != pSpawn->SpawnID || inst.ruleId == rule.id)
+				return false;
+			const HazardRule* other = FindRule(inst.ruleId);
+			return other && other->mode == rule.mode;
+		});
+		if (replaced != m_instances.end())
+		{
+			SPDLOG_DEBUG("Hazard: rule {} replaces older rules for {} ({})", rule.id, pSpawn->DisplayedName, pSpawn->SpawnID);
+			m_instances.erase(replaced, m_instances.end());
+			m_dirty = true;
+			m_overlayDirty = true;
+		}
 
 		bool exists = std::any_of(m_instances.begin(), m_instances.end(),
 			[&](const Instance& inst) { return inst.ruleId == rule.id && inst.spawnId == pSpawn->SpawnID; });
@@ -886,6 +942,7 @@ void HazardManager::RebuildSnapshot()
 		entry.height = inst.floorHeight;
 		entry.eqPos = inst.pathedPos;
 		entry.inside = rule->inside;
+		entry.priority = rule->EffectivePriority();
 		entry.ruleId = inst.ruleId;
 		entry.spawnId = inst.spawnId;
 		entry.name = inst.name;
@@ -1343,6 +1400,23 @@ bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule
 		{
 			if (!ParseBool(value, rule.sticky)) { error = fmt::format("bad sticky '{}'", value); return false; }
 		}
+		else if (mq::ci_equals(key, "race"))
+		{
+			if (!IsNumber(std::string(value).c_str()) || GetIntFromString(value, -1) < 0)
+			{
+				error = fmt::format("bad race '{}' (a race id, e.g. from ${{Spawn[...].Race.ID}} or /nav avoid list)", value);
+				return false;
+			}
+			rule.race = GetIntFromString(value, -1);
+		}
+		else if (mq::ci_equals(key, "priority") || mq::ci_equals(key, "prio"))
+		{
+			if (!ParsePriority(value, rule.priority))
+			{
+				error = fmt::format("bad priority '{}' (a number from 1 up, inf, or default)", value);
+				return false;
+			}
+		}
 		else
 		{
 			error = fmt::format("unknown option '{}'", arg);
@@ -1351,6 +1425,96 @@ bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule
 	}
 
 	out = rule;
+	return true;
+}
+
+bool HazardManager::ParsePriority(std::string_view text, float& out)
+{
+	if (mq::ci_equals(text, "inf") || mq::ci_equals(text, "infinite") || mq::ci_equals(text, "infinity")
+		|| mq::ci_equals(text, "never") || mq::ci_equals(text, "max"))
+	{
+		out = kHazardPriorityInfinite;
+		return true;
+	}
+	if (mq::ci_equals(text, "default"))
+	{
+		out = kHazardPriorityDefault;
+		return true;
+	}
+	if (text.empty() || !IsNumber(std::string(text).c_str()))
+		return false;
+
+	float value = GetFloatFromString(text, 0.f);
+	if (!(value >= 1.f) || std::isinf(value))
+		return false;
+	out = value;
+	return true;
+}
+
+std::string HazardManager::PriorityToString(float priority)
+{
+	if (priority == kHazardPriorityDefault)
+		return "default";
+	if (std::isinf(priority))
+		return "inf";
+	return fmt::format("{:g}", priority);
+}
+
+bool HazardManager::SetRulePriority(int id, float priority)
+{
+	for (HazardRule& rule : m_rules)
+	{
+		if (rule.id == id)
+		{
+			rule.priority = priority;
+			m_dirty = true;   // snapshot entries carry the priority
+			if (!rule.transient)
+				SaveRules();
+			return true;
+		}
+	}
+	return false;
+}
+
+int HazardManager::FindSameRule(const HazardRule& rule) const
+{
+	for (const HazardRule& existing : m_rules)
+	{
+		if (!existing.transient
+			&& existing.ConfiguredMode() == rule.mode
+			&& mq::ci_equals(existing.pattern, rule.pattern)
+			&& existing.groundItem == rule.groundItem
+			&& existing.spawnType == rule.spawnType
+			&& existing.race == rule.race)
+		{
+			return existing.id;
+		}
+	}
+	return 0;
+}
+
+bool HazardManager::ReplaceRule(int id, const HazardRule& rule)
+{
+	auto it = std::find_if(m_rules.begin(), m_rules.end(), [id](const HazardRule& r) { return r.id == id; });
+	if (it == m_rules.end())
+		return false;
+
+	HazardRule replacement = rule;
+	replacement.id = id;
+	*it = replacement;
+
+	// radii, arcs and priority may all have changed: track its spawns from scratch
+	m_reverts.erase(std::remove_if(m_reverts.begin(), m_reverts.end(),
+		[id](const RuleRevert& r) { return r.ruleId == id; }), m_reverts.end());
+	m_instances.erase(std::remove_if(m_instances.begin(), m_instances.end(),
+		[id](const Instance& inst) { return inst.ruleId == id; }), m_instances.end());
+	m_rescanRequested = true;
+	m_dirty = true;
+	m_overlayDirty = true;
+	m_mapVersion = 0;
+
+	if (!replacement.transient)
+		SaveRules();
 	return true;
 }
 
@@ -1498,6 +1662,8 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 		text += " type=ground";
 	else if (rule.spawnType != -1)
 		text += fmt::format(" type={}", SpawnTypeToString(rule.spawnType));
+	if (rule.race >= 0)
+		text += fmt::format(" race={}", rule.race);
 	if (rule.mode == HazardMode::Seek)
 		text += fmt::format(" radius={} soft={}", RadiusToString(rule.hard), RadiusToString(rule.soft));
 	else
@@ -1511,6 +1677,8 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 		std::string ret = ReturnToString(rule.returnTo);
 		text += ret.find(' ') != std::string::npos ? fmt::format(" return=\"{}\"", ret) : fmt::format(" return={}", ret);
 	}
+	if (rule.priority != kHazardPriorityDefault)
+		text += fmt::format(" priority={}", PriorityToString(rule.priority));
 	if (!rule.sticky)
 		text += " sticky=off";
 	return text;
@@ -2261,8 +2429,9 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 	const HazardMode mode = rule.savedMode.value_or(rule.mode);
 	const bool enabled = rule.savedEnabled.value_or(rule.enabled);
 
-	// the return point is an optional 11th field: rule lines without it (older builds) still load
-	return fmt::format("{}|{}|{}|{}|{}|{:g}|{:g}|{}|{}|{}|{}",
+	// the return point (11th), priority (12th) and race (13th) are optional: rule lines without them
+	// (older builds) still load. The extra fields are only written when set.
+	std::string line = fmt::format("{}|{}|{}|{}|{}|{:g}|{:g}|{}|{}|{}|{}",
 		mode == HazardMode::Avoid ? "avoid" : "seek",
 		rule.pattern,
 		rule.groundItem ? "ground" : SpawnTypeToString(rule.spawnType),
@@ -2274,6 +2443,11 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 		rule.sticky ? 1 : 0,
 		enabled ? 1 : 0,
 		ReturnToString(rule.returnTo));
+	if (rule.priority != kHazardPriorityDefault || rule.race >= 0)
+		line += fmt::format("|{}", PriorityToString(rule.priority));
+	if (rule.race >= 0)
+		line += fmt::format("|{}", rule.race);
+	return line;
 }
 
 bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) const
@@ -2309,6 +2483,11 @@ bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) cons
 		if (!ParseReturn(parts[10], rule.returnTo, error))
 			SPDLOG_WARN("Hazard: ignoring the return point of rule \"{}\": {}", rule.pattern, error);
 	}
+
+	if (parts.size() >= 12 && !ParsePriority(parts[11], rule.priority))
+		SPDLOG_WARN("Hazard: ignoring the priority '{}' of rule \"{}\"", parts[11], rule.pattern);
+	if (parts.size() >= 13 && !parts[12].empty())
+		rule.race = GetIntFromString(parts[12], -1);
 
 	out = rule;
 	return true;
@@ -2523,8 +2702,10 @@ void HazardManager::PrintRules(HazardMode mode) const
 			const char* state = seekNow
 				? (dist <= inst.hardRadius && dist >= inst.softRadius ? " \ag[IN ZONE]\ax" : "")
 				: (dist <= inst.hardRadius ? " \ar[INSIDE]\ax" : "");
-			WriteChatf(PLUGIN_MSG "      \ay%s\ax (%s%u) dist \ag%.1f\ax %s %.1f soft %.1f%s%s",
-				inst.name.c_str(), inst.ground ? "ground " : "", inst.spawnId, dist,
+			// the race tells apart spawns that share a name (race=)
+			std::string race = inst.ground ? std::string() : fmt::format(" race {}", inst.race);
+			WriteChatf(PLUGIN_MSG "      \ay%s\ax (%s%u%s) dist \ag%.1f\ax %s %.1f soft %.1f%s%s",
+				inst.name.c_str(), inst.ground ? "ground " : "", inst.spawnId, race.c_str(), dist,
 				seekNow ? "radius" : "hard", inst.hardRadius, inst.softRadius, state,
 				inst.renamed ? " \ao[renamed]\ax" : "");
 		}
@@ -2895,13 +3076,15 @@ bool HazardManager::HandleLureCommand(const char* sub, char* mutableLine)
 static void HazardHelp()
 {
 	WriteChatf(PLUGIN_MSG "\aoHazard Commands:\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [sticky=on|off]\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [priority=<n>|inf] [race=<id>] [sticky=on|off]\ax");
 	WriteChatf(PLUGIN_MSG "    avoid every spawn whose name contains <name>. hard = never enter, soft = keep this far if possible.");
+	WriteChatf(PLUGIN_MSG "    race=<id> only matches that race (same-named auras of different colors; list shows each spawn's race). Adding the same rule again replaces it; a spawn is tracked by its newest avoid rule and newest seek rule only.");
 	WriteChatf(PLUGIN_MSG "    inside=flee (default) lets paths leave the hazard when you're caught in it; inside=hold refuses to move.");
 	WriteChatf(PLUGIN_MSG "    return=here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\" - with autonomy on, escape to this spot instead of the nearest safe one.");
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid remove <id|\"name\">\ax, \ag/nav avoid list\ax, \ag/nav avoid clear\ax, \ag/nav avoid enable|disable <id>\ax");
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid return <id|\"name\"> <here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\"|none>\ax - set or clear a rule's return point");
-	WriteChatf(PLUGIN_MSG "\ag/nav seek add \"<name>\" [type=...] [radius=<n>|rampage] [soft=<n>] [arc=back|...]\ax - with autonomy on, go to and stay within radius of the spawn (not closer than soft). Also remove/list/clear/enable/disable.");
+	WriteChatf(PLUGIN_MSG "\ag/nav seek add \"<name>\" [type=...] [radius=<n>|rampage] [soft=<n>] [arc=back|...] [priority=<n>]\ax - with autonomy on, go to and stay within radius of the spawn (not closer than soft). Also remove/list/clear/enable/disable.");
+	WriteChatf(PLUGIN_MSG "\ag/nav avoid|seek priority <id|\"name\"> <n|inf|default>\ax - when rules conflict, the higher priority wins: autonomy stands in or crosses a hazard of lower priority to satisfy a higher one. Avoid rules default to inf (never), seek rules to 1.");
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off\ax - pause your CWTN class plugin during those moves (default on; only if ${CWTN.Paused} is FALSE)");
@@ -2944,8 +3127,17 @@ bool HazardManager::HandleCommand(const char* line)
 				return true;
 			}
 
-			int id = AddRule(rule);
-			SPDLOG_INFO("Added hazard rule {}: {}", id, DescribeRule(rule));
+			// the same rule again (same name, mode, type, race) replaces the old one instead of stacking on it
+			if (int existing = FindSameRule(rule))
+			{
+				ReplaceRule(existing, rule);
+				SPDLOG_INFO("Replaced hazard rule {}: {}", existing, DescribeRule(rule));
+			}
+			else
+			{
+				int id = AddRule(rule);
+				SPDLOG_INFO("Added hazard rule {}: {}", id, DescribeRule(rule));
+			}
 			if (mode == HazardMode::Seek && !m_autonomy)
 				SPDLOG_INFO("Seek rules only move you while autonomy is on: /nav hazard on");
 			return true;
@@ -3031,6 +3223,42 @@ bool HazardManager::HandleCommand(const char* line)
 				SPDLOG_INFO("Rule {}: {}", id, ret.IsSet()
 					? fmt::format("autonomy returns to {}", ReturnToString(ret))
 					: std::string("return point cleared"));
+			}
+			return true;
+		}
+
+		// /nav avoid|seek priority <id|"name"> <n|inf|default>
+		if (!_stricmp(sub, "priority") || !_stricmp(sub, "prio"))
+		{
+			char value[MAX_STRING] = { 0 };
+			GetArg(value, mutableLine, 4);
+			float priority = kHazardPriorityDefault;
+			if (!arg[0] || !ParsePriority(value, priority))
+			{
+				SPDLOG_ERROR("Usage: /nav {} priority <id|\"name\"> <number from 1 up|inf|default>", cmd);
+				return true;
+			}
+
+			std::vector<int> ids;
+			for (const HazardRule& rule : m_rules)
+			{
+				if (rule.ConfiguredMode() != mode)
+					continue;
+				if (IsNumber(arg) ? rule.id == GetIntFromString(arg, 0) : mq::ci_equals(rule.pattern, arg))
+					ids.push_back(rule.id);
+			}
+			if (ids.empty())
+			{
+				SPDLOG_ERROR("No {} rule {}", cmd, arg);
+				return true;
+			}
+
+			for (int id : ids)
+			{
+				SetRulePriority(id, priority);
+				const HazardRule* rule = FindRule(id);
+				SPDLOG_INFO("Rule {}: priority {}{}", id, PriorityToString(rule->EffectivePriority()),
+					priority == kHazardPriorityDefault ? " (default)" : "");
 			}
 			return true;
 		}

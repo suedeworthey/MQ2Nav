@@ -406,6 +406,9 @@ std::unique_ptr<StraightPath> NavigationPath::RecomputePath(
 
 	const float heightExtent = settings.hazard_height_extent;
 	uint64_t demotedMask = hazards ? hazards->DemotableMask(startPos, heightExtent) : 0;
+	// an autonomous move fixing something important may cross less important hazards (see HazardRule::priority)
+	if (hazards && m_destinationInfo && m_destinationInfo->hazardCrossBelow > 0.f)
+		demotedMask |= hazards->CrossableMask(m_destinationInfo->hazardCrossBelow, startPos, heightExtent);
 
 	m_filter.ClearPathLocalState();
 	m_filter.SetHazards(nullptr);

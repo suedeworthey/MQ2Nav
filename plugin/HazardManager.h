@@ -16,6 +16,7 @@
 #include <glm/glm.hpp>
 
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,6 +41,14 @@ constexpr float kHazardRadiusDefault = -1.f;
 
 enum class HazardMode : uint8_t { Avoid, Seek };
 enum class HazardInsideAction : uint8_t { Flee, Hold };
+
+// Priority (priority=): how much a rule matters when autonomy can't satisfy every rule at once. 1 and up,
+// or infinite ("inf"): a rule that never gives way. An avoid rule's hazard may be stood in, or crossed, to
+// satisfy a rule of higher priority; a seek zone may be left for one. Avoid rules default to infinite, so
+// they keep their "never enter" meaning until given a number; seek rules default to 1.
+constexpr float kHazardPriorityInfinite = std::numeric_limits<float>::infinity();
+constexpr float kHazardPriorityDefault = 0.f;   // stored value: the default for the rule's mode
+constexpr float kHazardSeekDefaultPriority = 1.f;
 
 // Where autonomy goes when it gets you out of this hazard (return=), instead of the nearest safe spot
 // around it. If nothing near the return point is safe and reachable, the usual escape is used.
@@ -69,6 +78,7 @@ struct HazardRule
 	HazardMode mode = HazardMode::Avoid;
 	std::string pattern;                 // case-insensitive substring of Name or DisplayedName
 	int spawnType = -1;                  // eSpawnType, -1 = any
+	int race = -1;                       // race=: only spawns of this race (same-named auras of different colors), -1 = any
 	bool groundItem = false;             // match ground items (type=ground) instead of spawns
 
 	// Avoid: hard = never enter, soft = preferred standoff (cost penalty between hard and soft).
@@ -79,6 +89,7 @@ struct HazardRule
 	float arcWidthDeg = 360.f;           // 360 = full circle
 	HazardInsideAction inside = HazardInsideAction::Flee;
 	HazardReturn returnTo;               // avoid only: where autonomy goes when escaping (return=)
+	float priority = kHazardPriorityDefault;   // priority=: >= 1, kHazardPriorityInfinite, or the default
 	bool sticky = true;                  // keep tracking a matched spawn even if its name/type changes
 	bool enabled = true;
 	bool transient = false;              // added through the API without persisting (or by a lure)
@@ -92,6 +103,15 @@ struct HazardRule
 
 	// the mode the user configured, ignoring a trigger's temporary change
 	HazardMode ConfiguredMode() const { return savedMode.value_or(mode); }
+
+	// the priority in effect: the configured one, or the default for the current mode (a trigger that
+	// switches an avoid rule to seek also switches its default)
+	float EffectivePriority() const
+	{
+		if (priority != kHazardPriorityDefault)
+			return priority;
+		return mode == HazardMode::Avoid ? kHazardPriorityInfinite : kHazardSeekDefaultPriority;
+	}
 };
 
 // A room (/nav room): a polygon on the map that autonomous moves (escapes, return points, seek zones,
@@ -158,6 +178,7 @@ struct HazardEntry
 	float height = 0.f;          // navmesh y of the floor under the spawn
 	glm::vec3 eqPos{ 0.f };
 	HazardInsideAction inside = HazardInsideAction::Flee;
+	float priority = kHazardPriorityInfinite;   // the rule's effective priority
 	int ruleId = 0;
 	uint32_t spawnId = 0;
 	std::string name;
@@ -182,6 +203,11 @@ struct HazardSnapshot
 	// inside=flee hazards with their own bit (index < 63). inside=hold hazards stay hard, so a player
 	// standing in one holds position.
 	uint64_t DemotableMask(const glm::vec3& meshPos, float heightExtent) const;
+
+	// Mask of avoid hazards below `priority` that an autonomous move may cross (passable, expensive) on its
+	// way to fixing something more important. Never infinite ones, never ones past index 62, and not an
+	// inside=hold hazard the position is in (standing still is what that rule is for).
+	uint64_t CrossableMask(float priority, const glm::vec3& startMeshPos, float heightExtent) const;
 
 	// index of the first avoid hazard (outside skipMask) whose hard shape contains the position, or -1
 	int FindContaining(const glm::vec3& meshPos, float heightExtent, uint64_t skipMask = 0) const;
@@ -219,6 +245,10 @@ public:
 	bool ParseRule(std::string_view args, HazardMode mode, HazardRule& out, std::string& error) const;
 
 	int AddRule(HazardRule rule);                  // returns the new rule id
+	// a saved rule for the same spawns as `rule` (same name, mode, type and race), or 0
+	int FindSameRule(const HazardRule& rule) const;
+	// replace a rule's settings, keeping its id (adding a rule that already exists)
+	bool ReplaceRule(int id, const HazardRule& rule);
 	bool RemoveRule(int id);
 	int RemoveRulesByPattern(std::string_view pattern, const HazardMode* mode = nullptr);
 	// transientOnly: only rules added through the API. mode: only rules of that mode (null = all)
@@ -226,6 +256,11 @@ public:
 	bool SetRuleEnabled(int id, bool enabled);
 	bool SetRuleMode(int id, HazardMode mode);
 	bool SetRuleReturn(int id, const HazardReturn& ret);
+	bool SetRulePriority(int id, float priority);
+
+	// parse a priority= value: a number >= 1, "inf"/"infinite"/"never", or "default"
+	static bool ParsePriority(std::string_view text, float& out);
+	static std::string PriorityToString(float priority);
 
 	const std::vector<HazardRule>& GetRules() const { return m_rules; }
 	const HazardRule* GetRule(int id) const { return FindRule(id); }

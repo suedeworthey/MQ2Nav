@@ -200,6 +200,27 @@ float HazardMover::Random01()
 	return std::uniform_real_distribution<float>(0.f, 1.f)(m_rng);
 }
 
+int HazardMover::ReactionDelayMs(int minMs, int maxMs)
+{
+	if (maxMs <= minMs)
+		return minMs;
+
+	// Human reaction times aren't spread evenly: they bunch up a little above the fastest possible and
+	// trail off towards slow ones. A log-normal on top of the minimum gives that shape; with 250-1000
+	// the median is about 0.5 s, three quarters land between 0.4 and 0.7 s, and 1-2% take over 0.9 s.
+	const float range = static_cast<float>(maxMs - minMs);
+	const float median = 0.35f * range;
+	std::normal_distribution<float> normal(0.f, 0.5f);
+	for (int attempt = 0; attempt < 8; ++attempt)
+	{
+		float delay = median * std::exp(normal(m_rng));
+		if (delay <= range)
+			return minMs + static_cast<int>(delay);
+	}
+
+	return std::uniform_int_distribution<int>(minMs, maxMs)(m_rng);
+}
+
 //----------------------------------------------------------------------------
 
 int HazardMover::FindHazardToEscape(const HazardSnapshot& snapshot, const glm::vec3& meshPos, bool* hardBreach) const
@@ -233,6 +254,73 @@ int HazardMover::FindHazardToEscape(const HazardSnapshot& snapshot, const glm::v
 
 	*hardBreach = false;
 	return softHit;
+}
+
+int HazardMover::FindUncrossable(const HazardSnapshot& snapshot, const glm::vec3& meshPos, float limit) const
+{
+	const float heightExtent = nav::GetSettings().hazard_height_extent;
+	glm::vec2 p{ meshPos.x, meshPos.z };
+	for (size_t i = 0; i < snapshot.hazards.size(); ++i)
+	{
+		const HazardEntry& h = snapshot.hazards[i];
+		if (h.mode != HazardMode::Avoid || h.inside != HazardInsideAction::Flee || h.priority <= limit)
+			continue;
+		if (std::fabs(meshPos.y - h.height) <= heightExtent && hazard::PointInShape(h.shape, p, h.hardRadius))
+			return static_cast<int>(i);
+	}
+	return -1;
+}
+
+HazardMover::Violation HazardMover::Assess(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const
+{
+	auto& settings = nav::GetSettings();
+	const float heightExtent = settings.hazard_height_extent;
+	glm::vec2 p{ meshPos.x, meshPos.z };
+	Violation v;
+
+	// seek rules: broken when outside every one of the rule's zones
+	struct SeekRule { int ruleId; float priority; bool satisfied; };
+	std::vector<SeekRule> seekRules;
+
+	for (size_t i = 0; i < snapshot.hazards.size(); ++i)
+	{
+		const HazardEntry& h = snapshot.hazards[i];
+		if (h.mode == HazardMode::Seek)
+		{
+			auto it = std::find_if(seekRules.begin(), seekRules.end(), [&](const SeekRule& r) { return r.ruleId == h.ruleId; });
+			if (it == seekRules.end())
+			{
+				seekRules.push_back({ h.ruleId, h.priority, false });
+				it = seekRules.end() - 1;
+			}
+			if (!it->satisfied && snapshot.SatisfiesSeek(i, meshPos, heightExtent))
+				it->satisfied = true;
+			continue;
+		}
+
+		if (std::fabs(meshPos.y - h.height) > heightExtent)
+			continue;
+		if (hazard::PointInShape(h.shape, p, h.hardRadius))
+		{
+			v.worst = std::max(v.worst, h.priority);
+			v.total += h.priority;
+		}
+		else if (settings.hazard_evade_soft && h.inside == HazardInsideAction::Flee && h.softRadius > h.hardRadius
+			&& hazard::PointInShape(h.shape, p, h.softRadius))
+		{
+			++v.soft;
+		}
+	}
+
+	for (const SeekRule& r : seekRules)
+	{
+		if (!r.satisfied)
+		{
+			v.worst = std::max(v.worst, r.priority);
+			v.total += r.priority;
+		}
+	}
+	return v;
 }
 
 void HazardMover::OnPulse()
@@ -300,18 +388,26 @@ void HazardMover::OnPulse()
 
 		int minMs = settings.hazard_reaction_min_ms;
 		int maxMs = std::max(minMs, settings.hazard_reaction_max_ms);
-		auto startReacting = [&](bool seek, const std::string& name)
+		// noticedAt: when the situation began. Time already spent since then (the seek grace) is part of
+		// the reaction, not added on top of it, so leaving a seek zone is answered as quickly as a hazard.
+		auto startReacting = [&](bool seek, const std::string& name, clock::time_point noticedAt)
 		{
-			int delay = std::uniform_int_distribution<int>(minMs, maxMs)(m_rng);
-			m_deadline = now + std::chrono::milliseconds(delay);
+			int delay = ReactionDelayMs(minMs, maxMs);
+			m_deadline = std::max(now, noticedAt + std::chrono::milliseconds(delay));
 			m_pendingSeek = seek;
 			m_state = State::Pending;
-			SPDLOG_DEBUG("Hazard autonomy: {} '{}', reacting in {}ms", seek ? "outside seek zone" : "inside", name, delay);
+			SPDLOG_DEBUG("Hazard autonomy: {} '{}', reaction {}ms, moving in {}ms", seek ? "outside seek zone" : "inside", name,
+				delay, std::chrono::duration_cast<std::chrono::milliseconds>(m_deadline - now).count());
 		};
 
 		// getting out of an avoid hazard comes first
 		bool breach = false;
-		int index = FindHazardToEscape(*snapshot, meshPos, &breach);
+		const int insideIndex = FindHazardToEscape(*snapshot, meshPos, &breach);
+		int index = insideIndex;
+		// standing in a hazard on purpose (every way out breaks something more important): until the next
+		// look, seek zones are still looked after
+		if (index >= 0 && m_escapeHeldByPriority && now < m_noEscapeUntil)
+			index = -1;
 		if (index >= 0)
 		{
 			if (now < m_noEscapeUntil)
@@ -322,10 +418,14 @@ void HazardMover::OnPulse()
 				return;
 
 			m_pendingSpawnId = snapshot->hazards[index].spawnId;
-			startReacting(false, snapshot->hazards[index].name);
+			startReacting(false, snapshot->hazards[index].name, now);
 			return;
 		}
-		m_lastFailedSpawnId = 0;
+		if (insideIndex < 0)
+		{
+			m_lastFailedSpawnId = 0;
+			m_escapeHeldByPriority = false;
+		}
 
 		// Then getting into a seek zone, after being outside it for the grace period. Never while another
 		// navigation command is running: the player (or a plugin) going somewhere wins over seeking,
@@ -355,7 +455,7 @@ void HazardMover::OnPulse()
 		}
 
 		m_pendingSpawnId = snapshot->hazards[seekIndex].spawnId;
-		startReacting(true, snapshot->hazards[seekIndex].name);
+		startReacting(true, snapshot->hazards[seekIndex].name, m_seekUnsatisfiedSince);
 		return;
 	}
 
@@ -367,9 +467,11 @@ void HazardMover::OnPulse()
 			return;
 		}
 
-		// an avoid breach always wins over a pending seek
+		// an avoid breach always wins over a pending seek (unless it's one we're standing in on purpose)
 		bool breach = false;
 		int index = FindHazardToEscape(*snapshot, meshPos, &breach);
+		if (index >= 0 && m_pendingSeek && m_escapeHeldByPriority && now < m_noEscapeUntil)
+			index = -1;
 		// (a navigation command started meanwhile cancels a pending seek)
 		int seekIndex = index < 0 && m_pendingSeek && !g_mq2Nav->IsActive() ? FindSeekTarget(*snapshot, meshPos) : -1;
 		if (index < 0 && seekIndex < 0)
@@ -411,21 +513,25 @@ void HazardMover::OnPulse()
 		const float heightExtent = settings.hazard_height_extent;
 		glm::vec3 targetMesh{ m_moveTarget.x, m_moveTarget.z, m_moveTarget.y };
 
+		// the target got worse than when it was picked: a hazard moved onto it or a new one appeared, or a
+		// seek zone it was in moved away
+		const bool targetWorse = m_moveTargetViolation < Assess(*snapshot, targetMesh);
+
 		if (m_moveIsSeek)
 		{
-			// caught by an avoid hazard on the way: getting out wins
-			bool breach = false;
-			int index = FindHazardToEscape(*snapshot, meshPos, &breach);
-			if (index >= 0 && breach)
+			// caught on the way by an avoid hazard that matters more than what this move is fixing: getting out
+			// wins (hazards it may cross, or was already standing in, don't count)
+			int index = FindUncrossable(*snapshot, meshPos, m_moveCrossBelow);
+			if (index >= 0)
 			{
 				SPDLOG_DEBUG("Hazard autonomy: hazard on the way into the seek zone, getting out first");
-				if (!PlanAndStart(*snapshot, index, breach))
+				if (!PlanAndStart(*snapshot, index, true))
 					m_nextReplan = now + 1s;
 				return;
 			}
 
 			// the zone moved or turned (e.g. "behind the boss"): pick a spot in it again
-			bool targetStillGood = snapshot->FindContaining(targetMesh, heightExtent) < 0;
+			bool targetStillGood = !targetWorse;
 			if (targetStillGood)
 			{
 				targetStillGood = false;
@@ -453,8 +559,8 @@ void HazardMover::OnPulse()
 			return;
 		}
 
-		// the escape point became unsafe (the hazard moved onto it, or a new one appeared): pick another
-		if (snapshot->FindContaining(targetMesh, heightExtent) >= 0)
+		// the escape point became worse (the hazard moved onto it, or a new one appeared): pick another
+		if (targetWorse)
 		{
 			bool breach = false;
 			int index = FindHazardToEscape(*snapshot, meshPos, &breach);
@@ -493,19 +599,27 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 			return true;
 	}
 
-	// Standoff: just outside the hard radius plus a random part of the soft band, so the spot differs
-	// every time (and isn't always the same exact distance). When soft breaches are evaded too, the spot
-	// has to be outside the soft radius, or we'd just move to another spot that triggers again.
-	const float margin = std::max(2.f, hazard.hardRadius * 0.05f);
-	const bool beyondSoft = settings.hazard_evade_soft && hazard.softRadius > hazard.hardRadius;
-	const float baseRadius = beyondSoft ? hazard.softRadius : hazard.hardRadius;
-	const float band = beyondSoft
-		? std::max(2.f, (hazard.softRadius - hazard.hardRadius) * 0.3f)
-		: std::max(0.f, hazard.softRadius - hazard.hardRadius);
+	// Only spots better than staying put count (see Violation): normally that means outside every hazard,
+	// but a hazard of lower priority may be stood in, or crossed, when that keeps something more important.
+	const Violation here = Assess(snapshot, meshPos);
 	(void)hardBreach;
-	const int count = settings.hazard_candidate_count;
-	const float angleJitter = Random01() * hazard::kTwoPi;
 
+	// Rings to look on: around this hazard, and around every other one we're inside too. When hazards
+	// overlap (two rules on one spawn, or a big aura around a small one), the way out of the inner one is
+	// beyond the outer one.
+	std::vector<int> rings{ hazardIndex };
+	for (size_t i = 0; i < snapshot.hazards.size() && rings.size() < 4; ++i)
+	{
+		const HazardEntry& h = snapshot.hazards[i];
+		if (static_cast<int>(i) != hazardIndex && h.mode == HazardMode::Avoid
+			&& std::fabs(meshPos.y - h.height) <= heightExtent
+			&& hazard::PointInShape(h.shape, glm::vec2{ meshPos.x, meshPos.z }, h.hardRadius))
+		{
+			rings.push_back(static_cast<int>(i));
+		}
+	}
+
+	const int count = settings.hazard_candidate_count;
 	dtQueryFilter filter; // projection only
 	const float extents[3] = { 2.f, heightExtent, 2.f };
 	const auto boundary = m_manager->GetMoveBoundary();
@@ -513,65 +627,89 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 	m_lastCandidates.clear();
 	Candidate best;
 	bool found = false;
+	bool worseOnly = false;   // spots existed, but none better than staying
 
-	for (int i = 0; i < count; ++i)
+	for (int ringIndex : rings)
 	{
-		float angle = angleJitter + hazard::kTwoPi * i / count;
-		float radius = baseRadius + margin + band * Random01();
-		glm::vec2 p2 = hazard.shape.center + hazard::DirectionFromAngle(angle) * radius;
-		if (!InsideBoundary(boundary.get(), p2))
-			continue; // outside the room
+		const HazardEntry& ring = snapshot.hazards[ringIndex];
 
-		// project onto the mesh near our own floor
-		float probe[3] = { p2.x, meshPos.y, p2.y };
-		float nearest[3];
-		dtPolyRef ref = 0;
-		query->findNearestPoly(probe, extents, &filter, &ref, nearest);
-		if (!ref || glm::distance(glm::vec2{ nearest[0], nearest[2] }, p2) > 2.f)
-			continue;
+		// Standoff: just outside the hard radius plus a random part of the soft band, so the spot differs
+		// every time (and isn't always the same exact distance). When soft breaches are evaded too, the spot
+		// has to be outside the soft radius, or we'd just move to another spot that triggers again.
+		const float margin = std::max(2.f, ring.hardRadius * 0.05f);
+		const bool beyondSoft = settings.hazard_evade_soft && ring.softRadius > ring.hardRadius;
+		const float baseRadius = beyondSoft ? ring.softRadius : ring.hardRadius;
+		const float band = beyondSoft
+			? std::max(2.f, (ring.softRadius - ring.hardRadius) * 0.3f)
+			: std::max(0.f, ring.softRadius - ring.hardRadius);
+		const float angleJitter = Random01() * hazard::kTwoPi;
 
-		glm::vec3 candidateMesh{ nearest[0], nearest[1], nearest[2] };
-		if (std::fabs(candidateMesh.y - meshPos.y) > heightExtent)
-			continue; // different floor
-		if (snapshot.FindContaining(candidateMesh, heightExtent) >= 0)
-			continue; // inside this or another hazard
-		if (beyondSoft && hazard::PointInShape(hazard.shape, glm::vec2{ candidateMesh.x, candidateMesh.z }, hazard.softRadius))
-			continue; // projection pulled it back into the soft band
-
-		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
-		float length = PathLengthTo(eqPos);
-		if (length < 0.f)
-			continue;
-
-		// prefer spots away from other hazards
-		float otherDistance = 50.f;
-		glm::vec2 c2{ candidateMesh.x, candidateMesh.z };
-		for (size_t j = 0; j < snapshot.hazards.size(); ++j)
+		for (int i = 0; i < count; ++i)
 		{
-			if (static_cast<int>(j) == hazardIndex)
-				continue;
-			const HazardEntry& other = snapshot.hazards[j];
-			if (other.mode != HazardMode::Avoid)
-				continue; // seek zones are places we *want* to be (see SeekBonus)
-			if (std::fabs(candidateMesh.y - other.height) > heightExtent)
-				continue;
-			otherDistance = std::min(otherDistance, hazard::DistanceToShape(other.shape, c2, other.hardRadius));
-		}
+			float angle = angleJitter + hazard::kTwoPi * i / count;
+			float radius = baseRadius + margin + band * Random01();
+			glm::vec2 p2 = ring.shape.center + hazard::DirectionFromAngle(angle) * radius;
+			if (!InsideBoundary(boundary.get(), p2))
+				continue; // outside the room
 
-		Candidate c;
-		c.eqPos = eqPos;
-		c.pathLength = length;
-		c.score = length
-			- settings.hazard_other_hazard_weight * otherDistance
-			+ settings.hazard_candidate_random_weight * length * Random01()
-			- AnchorBonus(eqPos)
-			- SeekBonus(snapshot, candidateMesh);
-		m_lastCandidates.push_back(c);
+			// project onto the mesh near our own floor
+			float probe[3] = { p2.x, meshPos.y, p2.y };
+			float nearest[3];
+			dtPolyRef ref = 0;
+			query->findNearestPoly(probe, extents, &filter, &ref, nearest);
+			if (!ref || glm::distance(glm::vec2{ nearest[0], nearest[2] }, p2) > 2.f)
+				continue;
 
-		if (!found || c.score < best.score)
-		{
-			best = c;
-			found = true;
+			glm::vec3 candidateMesh{ nearest[0], nearest[1], nearest[2] };
+			if (std::fabs(candidateMesh.y - meshPos.y) > heightExtent)
+				continue; // different floor
+			if (beyondSoft && hazard::PointInShape(ring.shape, glm::vec2{ candidateMesh.x, candidateMesh.z }, ring.softRadius))
+				continue; // projection pulled it back into the soft band
+
+			const Violation violation = Assess(snapshot, candidateMesh);
+			if (std::isinf(violation.worst))
+				continue; // inside a hazard that never gives way
+			if (!(violation < here))
+			{
+				worseOnly = true;
+				continue; // no better than staying: inside a hazard that matters as much, or out of a seek zone that matters more
+			}
+
+			glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
+			float length = PathLengthTo(eqPos, here.worst);
+			if (length < 0.f)
+				continue;
+
+			// prefer spots away from other hazards
+			float otherDistance = 50.f;
+			glm::vec2 c2{ candidateMesh.x, candidateMesh.z };
+			for (size_t j = 0; j < snapshot.hazards.size(); ++j)
+			{
+				if (std::find(rings.begin(), rings.end(), static_cast<int>(j)) != rings.end())
+					continue;
+				const HazardEntry& other = snapshot.hazards[j];
+				if (other.mode != HazardMode::Avoid)
+					continue; // seek zones are places we *want* to be (Assess)
+				if (std::fabs(candidateMesh.y - other.height) > heightExtent)
+					continue;
+				otherDistance = std::min(otherDistance, hazard::DistanceToShape(other.shape, c2, other.hardRadius));
+			}
+
+			Candidate c;
+			c.eqPos = eqPos;
+			c.pathLength = length;
+			c.violation = violation;
+			c.score = length
+				- settings.hazard_other_hazard_weight * otherDistance
+				+ settings.hazard_candidate_random_weight * length * Random01()
+				- AnchorBonus(eqPos);
+			m_lastCandidates.push_back(c);
+
+			if (!found || c.BetterThan(best))
+			{
+				best = c;
+				found = true;
+			}
 		}
 	}
 
@@ -579,17 +717,22 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 	{
 		if (m_lastFailedSpawnId != hazard.spawnId)
 		{
-			SPDLOG_WARN("Hazard autonomy: no safe spot found to get out of '{}', holding position", hazard.name);
+			if (worseOnly)
+				SPDLOG_INFO("Hazard autonomy: staying in '{}': every way out breaks a rule of the same or higher priority", hazard.name);
+			else
+				SPDLOG_WARN("Hazard autonomy: no safe spot found to get out of '{}', holding position", hazard.name);
 			m_lastFailedSpawnId = hazard.spawnId;
 		}
 
 		// the search is expensive: don't repeat it every reaction delay, even for a hard breach
 		m_noEscapeUntil = clock::now() + std::chrono::milliseconds(std::max(1000, settings.hazard_retarget_min_ms));
+		m_escapeHeldByPriority = worseOnly;
 		return false;
 	}
 
 	m_lastFailedSpawnId = 0;
-	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength);
+	m_escapeHeldByPriority = false;
+	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength, nullptr, false, here.worst);
 }
 
 bool HazardMover::IsUnsafeSpot(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const
@@ -755,6 +898,10 @@ bool HazardMover::PlanReturnTo(const HazardSnapshot& snapshot, const HazardRetur
 	const float spread = settings.hazard_return_radius;
 	const auto boundary = m_manager->GetMoveBoundary();
 
+	// a return spot is always clear of avoid hazards (IsUnsafeSpot), and must not be worse than staying
+	// (e.g. out of a seek zone that matters more than the hazard being escaped)
+	const Violation here = Assess(snapshot, meshPos);
+
 	m_lastCandidates.clear();
 	Candidate best;
 	bool found = false;
@@ -786,9 +933,12 @@ bool HazardMover::PlanReturnTo(const HazardSnapshot& snapshot, const HazardRetur
 		glm::vec3 candidateMesh{ nearest[0], nearest[1], nearest[2] };
 		if (IsUnsafeSpot(snapshot, candidateMesh))
 			continue;
+		const Violation violation = Assess(snapshot, candidateMesh);
+		if (here < violation)
+			continue;
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
-		float length = PathLengthTo(eqPos);
+		float length = PathLengthTo(eqPos, here.worst);
 		if (length < 0.f)
 			continue;
 
@@ -799,13 +949,13 @@ bool HazardMover::PlanReturnTo(const HazardSnapshot& snapshot, const HazardRetur
 		Candidate c;
 		c.eqPos = eqPos;
 		c.pathLength = length;
+		c.violation = violation;
 		c.score = 2.f * fromPoint + 0.1f * length
 			+ settings.hazard_candidate_random_weight * spread * Random01()
-			- AnchorBonus(eqPos)
-			- SeekBonus(snapshot, candidateMesh);
+			- AnchorBonus(eqPos);
 		m_lastCandidates.push_back(c);
 
-		if (!found || c.score < best.score)
+		if (!found || c.BetterThan(best))
 		{
 			best = c;
 			found = true;
@@ -817,17 +967,19 @@ bool HazardMover::PlanReturnTo(const HazardSnapshot& snapshot, const HazardRetur
 
 	m_lastReturnFailedRuleId = 0;
 	m_lastFailedSpawnId = 0;
+	m_escapeHeldByPriority = false;
 	SPDLOG_DEBUG("Hazard autonomy: returning to {} ({:.1f} away by path)", where, best.pathLength);
-	return BeginMove(best.eqPos, label, false, ruleId, best.pathLength);
+	return BeginMove(best.eqPos, label, false, ruleId, best.pathLength, nullptr, false, here.worst);
 }
 
-float HazardMover::PathLengthTo(const glm::vec3& eqPos) const
+float HazardMover::PathLengthTo(const glm::vec3& eqPos, float crossBelow) const
 {
 	auto dest = g_mq2Nav->ParseDestination(fmt::format("locxyz {:.2f} {:.2f} {:.2f}", eqPos.x, eqPos.y, eqPos.z),
 		spdlog::level::off);
 	if (!dest || !dest->valid)
 		return -1.f;
 	dest->boundary = m_manager->GetMoveBoundary();
+	dest->hazardCrossBelow = crossBelow;
 	return g_mq2Nav->GetNavigationPathLength(dest);
 }
 
@@ -841,7 +993,10 @@ int HazardMover::FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3&
 	const float heightExtent = nav::GetSettings().hazard_height_extent;
 	glm::vec2 p{ meshPos.x, meshPos.z };
 
-	// rules in snapshot order; a rule is satisfied when we're inside any of its zones
+	// A rule is satisfied when we're inside any of its zones. Of the unsatisfied ones, the one with the
+	// highest priority goes first (ties: snapshot order).
+	int bestIndex = -1;
+	float bestPriority = 0.f;
 	std::vector<int> checkedRules;
 	for (size_t i = 0; i < snapshot.hazards.size(); ++i)
 	{
@@ -874,10 +1029,13 @@ int HazardMover::FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3&
 			}
 		}
 
-		if (!satisfied && nearest >= 0)
-			return nearest;
+		if (!satisfied && nearest >= 0 && (bestIndex < 0 || h.priority > bestPriority))
+		{
+			bestIndex = nearest;
+			bestPriority = h.priority;
+		}
 	}
-	return -1;
+	return bestIndex;
 }
 
 bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
@@ -892,30 +1050,12 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 	const glm::vec3 meshPos = PlayerMeshPosition();
 	const float heightExtent = settings.hazard_height_extent;
 
-	// Seek rules we already satisfy must stay satisfied, so zones that don't overlap can't make us
-	// shuttle between them: we keep the one we're in unless a spot satisfies both.
-	auto ruleSatisfiedAt = [&](int ruleId, const glm::vec3& pos)
-	{
-		for (size_t i = 0; i < snapshot.hazards.size(); ++i)
-		{
-			if (snapshot.hazards[i].mode == HazardMode::Seek && snapshot.hazards[i].ruleId == ruleId
-				&& snapshot.SatisfiesSeek(i, pos, heightExtent))
-			{
-				return true;
-			}
-		}
-		return false;
-	};
-	std::vector<int> keepRules;
-	for (const HazardEntry& h : snapshot.hazards)
-	{
-		if (h.mode == HazardMode::Seek && h.ruleId != zone.ruleId
-			&& std::find(keepRules.begin(), keepRules.end(), h.ruleId) == keepRules.end()
-			&& ruleSatisfiedAt(h.ruleId, meshPos))
-		{
-			keepRules.push_back(h.ruleId);
-		}
-	}
+	// Only spots better than staying put count (see Violation). That keeps us in a seek zone we're already
+	// in unless a spot satisfies both, or the other one matters more (so zones that don't overlap can't
+	// make us shuttle between them), and out of avoid hazards unless this zone matters more than they do.
+	const Violation here = Assess(snapshot, meshPos);
+	bool worseOnly = false;   // spots existed, but none better than staying
+
 	const float inner = zone.softRadius;
 	const float outer = zone.hardRadius;
 	const int count = settings.hazard_candidate_count;
@@ -950,26 +1090,28 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 		glm::vec3 candidateMesh{ nearest[0], nearest[1], nearest[2] };
 		if (!snapshot.SatisfiesSeek(seekIndex, candidateMesh, heightExtent))
 			continue;
-		if (snapshot.FindContaining(candidateMesh, heightExtent) >= 0)
-			continue; // never into an avoid hazard
-		if (std::any_of(keepRules.begin(), keepRules.end(),
-			[&](int ruleId) { return !ruleSatisfiedAt(ruleId, candidateMesh); }))
+		const Violation violation = Assess(snapshot, candidateMesh);
+		if (std::isinf(violation.worst))
+			continue; // never into a hazard that never gives way
+		if (!(violation < here))
 		{
-			continue; // would leave a seek zone we're already in
+			worseOnly = true;
+			continue; // inside a hazard, or out of another seek zone, that matters as much or more
 		}
 
 		glm::vec3 eqPos{ candidateMesh.x, candidateMesh.z, candidateMesh.y };
-		float length = PathLengthTo(eqPos);
+		float length = PathLengthTo(eqPos, here.worst);
 		if (length < 0.f)
 			continue;
 
 		Candidate c;
 		c.eqPos = eqPos;
 		c.pathLength = length;
+		c.violation = violation;
 		c.score = length + settings.hazard_candidate_random_weight * length * Random01() - AnchorBonus(eqPos);
 		m_lastCandidates.push_back(c);
 
-		if (!found || c.score < best.score)
+		if (!found || c.BetterThan(best))
 		{
 			best = c;
 			found = true;
@@ -980,10 +1122,10 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 	{
 		if (m_lastSeekFailedSpawnId != zone.spawnId)
 		{
-			if (keepRules.empty())
-				SPDLOG_WARN("Hazard autonomy: no reachable spot in seek zone '{}' outside hazards", zone.name);
+			if (worseOnly)
+				SPDLOG_INFO("Hazard autonomy: staying put; every spot in '{}' is inside a hazard or out of a seek zone of the same or higher priority", zone.name);
 			else
-				SPDLOG_INFO("Hazard autonomy: staying put; no spot in '{}' also keeps you in your current seek zone", zone.name);
+				SPDLOG_WARN("Hazard autonomy: no reachable spot in seek zone '{}' outside hazards", zone.name);
 			m_lastSeekFailedSpawnId = zone.spawnId;
 		}
 
@@ -993,7 +1135,7 @@ bool HazardMover::PlanSeek(const HazardSnapshot& snapshot, int seekIndex)
 	}
 
 	m_lastSeekFailedSpawnId = 0;
-	return BeginMove(best.eqPos, zone.name, true, zone.ruleId, best.pathLength);
+	return BeginMove(best.eqPos, zone.name, true, zone.ruleId, best.pathLength, nullptr, false, here.worst);
 }
 
 float HazardMover::AnchorBonus(const glm::vec3& candidateEQ)
@@ -1015,18 +1157,6 @@ float HazardMover::AnchorBonus(const glm::vec3& candidateEQ)
 	return 0.f;
 }
 
-float HazardMover::SeekBonus(const HazardSnapshot& snapshot, const glm::vec3& candidateMesh) const
-{
-	// escaping a hazard into a spot that also satisfies a seek zone (e.g. stay in the aura, dodge the
-	// add): strongly preferred
-	const float heightExtent = nav::GetSettings().hazard_height_extent;
-	for (size_t i = 0; i < snapshot.hazards.size(); ++i)
-	{
-		if (snapshot.hazards[i].mode == HazardMode::Seek && snapshot.SatisfiesSeek(i, candidateMesh, heightExtent))
-			return 500.f;
-	}
-	return 0.f;
-}
 
 int HazardMover::RequestAnchor(uint32_t spawnId, float radius, uint32_t ttlMs)
 {
@@ -1053,7 +1183,7 @@ void HazardMover::ClearAnchor(int anchorId)
 }
 
 bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength,
-	const char* verbOverride, bool quiet)
+	const char* verbOverride, bool quiet, float crossBelow)
 {
 	// remember the command that was running, unless it's already one of ours
 	if (g_mq2Nav->IsActive())
@@ -1082,6 +1212,7 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 
 	// autonomous moves stay in the room
 	dest->boundary = m_manager->GetMoveBoundary();
+	dest->hazardCrossBelow = crossBelow;
 
 	const char* verb = verbOverride ? verbOverride : seek ? "moving into" : "moving out of";
 	dest->command = fmt::format("hazard: {} '{}'", verb, hazardName);
@@ -1093,6 +1224,11 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 	m_moveHazardName = hazardName;
 	m_moveIsSeek = seek;
 	m_moveRuleId = ruleId;
+	m_moveCrossBelow = crossBelow;
+	if (auto snapshot = GetHazardSnapshot())
+		m_moveTargetViolation = Assess(*snapshot, glm::vec3{ eqTarget.x, eqTarget.z, eqTarget.y });
+	else
+		m_moveTargetViolation = {};
 	m_lastMoveStart = clock::now();
 
 	g_mq2Nav->BeginNavigation(dest);
@@ -1389,6 +1525,9 @@ void HazardMover::DebugUI()
 	if (ImGui::TreeNode("Autonomy tuning"))
 	{
 		changed |= ImGui::DragIntRange2("Reaction (ms)", &settings.hazard_reaction_min_ms, &settings.hazard_reaction_max_ms, 10.f, 0, 5000);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Random delay before moving, like a player noticing. Most reactions land about a third of\n"
+				"the way from min to max; a few take nearly the max. Time outside a seek zone counts towards it.");
 		changed |= ImGui::DragInt("Min time between moves (ms)", &settings.hazard_retarget_min_ms, 10.f, 0, 10000);
 		changed |= ImGui::Checkbox("Also move when only inside the soft radius", &settings.hazard_evade_soft);
 		changed |= ImGui::DragInt("Escape points to consider", &settings.hazard_candidate_count, 0.2f, 4, 64);

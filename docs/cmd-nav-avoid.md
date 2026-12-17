@@ -9,8 +9,9 @@ tags:
 
 <!--cmd-syntax-start-->
 ```eqcommand
-/nav avoid add "<name>" [type=<type>] [hard=<n>|rampage] [soft=<n>|rampage] [arc=<arc>] [inside=flee|hold] [return=<where>] [sticky=on|off]
+/nav avoid add "<name>" [type=<type>] [race=<id>] [hard=<n>|rampage] [soft=<n>|rampage] [arc=<arc>] [inside=flee|hold] [return=<where>] [priority=<n>|inf] [sticky=on|off]
 /nav avoid return <id|"name"> <where>|none
+/nav avoid priority <id|"name"> <n>|inf|default
 /nav avoid remove <id|"name">
 /nav avoid enable|disable <id>
 /nav avoid list
@@ -28,7 +29,9 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 
 | Option | Description |
 |---|---|
-| `add "<name>"` | Avoid every spawn whose name contains `<name>` (case-insensitive). Quote names with spaces. |
+| `add "<name>"` | Avoid every spawn whose name contains `<name>` (case-insensitive). Quote names with spaces. Adding a rule with the same name, type and race again replaces it. A spawn is only tracked by its newest matching avoid rule. |
+| `race=<id>` | Only match spawns of this race, to tell apart same-named spawns such as a red and a green aura. `list` shows each tracked spawn's race. |
+| `priority=<n>` | When rules conflict, the higher priority wins: autonomy may stand in or cross this hazard to keep a rule of higher priority. A number from 1 up, or `inf` (default): never. See [Priorities](hazards.md#priorities). |
 | `type=<type>` | Only match this spawn type: `any` (default), `npc`, `pc`, `pet`, `mercenary`, `untargetable`, `aura`, `object`, `chest`, `trap`, `trigger`, `timer`, `banner`, `campfire`, `corpse`, `mount`, `flyer`, `item`. `type=ground` matches ground items instead of spawns. |
 | `hard=<n>` | Never enter this radius. Default 15. `radius=` is the same. `rampage` = your melee range to the spawn + 5. |
 | `soft=<n>` | Stay outside this radius when reasonable. Default: hard + 10. |
@@ -40,6 +43,7 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 | `sticky=off` | Stop tracking it when it no longer matches. |
 | `remove <id>` | Remove a rule by the id shown in `list`. `remove "<name>"` removes every rule with that exact name. |
 | `enable` / `disable <id>` | Turn a rule on or off without deleting it. |
+| `priority <id\|"name"> <n>` | Set the priority of an existing rule (`inf`, a number, or `default`). With a name, every avoid rule with exactly that name changes. |
 | `return <id\|"name"> <where>` | Set the return point of an existing rule (same values as `return=`), or remove it with `none`. With a name, every avoid rule with exactly that name changes. |
 | `list` | Avoid rules for this zone and the spawns each one tracks, with distance, `[INSIDE]` and `[renamed]`. |
 | `clear` | Remove every avoid rule for this zone (seek rules stay). |

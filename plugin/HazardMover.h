@@ -103,11 +103,39 @@ private:
 		std::string stopWhy;
 	};
 
+	// How bad a spot is under the rules' priorities (HazardRule::priority): the highest priority it breaks
+	// (inside an avoid hazard, outside every zone of a seek rule), then the sum of them, then soft rings it's
+	// in (only counted while soft breaches are evaded). Lower is better. Autonomy only moves you to a spot
+	// that is better than where you stand, so a hazard of lower priority is stood in when every way out of
+	// it breaks something more important.
+	struct Violation
+	{
+		float worst = 0.f;
+		float total = 0.f;
+		int soft = 0;
+
+		bool operator<(const Violation& o) const
+		{
+			if (worst != o.worst) return worst < o.worst;
+			if (total != o.total) return total < o.total;
+			return soft < o.soft;
+		}
+	};
+
 	struct Candidate
 	{
 		glm::vec3 eqPos{ 0.f };
 		float pathLength = 0.f;
 		float score = 0.f;
+		Violation violation;
+
+		// fewer/less important rules broken first, then the usual score
+		bool BetterThan(const Candidate& o) const
+		{
+			if (violation < o.violation) return true;
+			if (o.violation < violation) return false;
+			return score < o.score;
+		}
 	};
 
 	using clock = std::chrono::steady_clock;
@@ -117,16 +145,21 @@ private:
 
 	// index of the hazard the player should get out of, or -1
 	int FindHazardToEscape(const HazardSnapshot& snapshot, const glm::vec3& meshPos, bool* hardBreach) const;
+	// index of an inside=flee avoid hazard containing the position whose priority is above limit (one that
+	// matters more than what the current move is fixing), or -1
+	int FindUncrossable(const HazardSnapshot& snapshot, const glm::vec3& meshPos, float limit) const;
+	Violation Assess(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const;
 
 	bool PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, bool hardBreach);
 	void AbortMove(NavEndReason reason);   // stop our own move and finish it
 	// pathLength extends the move's timeout, so a far-away return point isn't given up on. verb replaces
-	// "moving out of"/"moving into"; quiet keeps frequent replans (lure) out of chat.
+	// "moving out of"/"moving into"; quiet keeps frequent replans (lure) out of chat. crossBelow: avoid
+	// hazards of lower priority may be crossed (see DestinationInfo::hazardCrossBelow).
 	bool BeginMove(const glm::vec3& eqTarget, const std::string& hazardName, bool seek, int ruleId, float pathLength,
-		const char* verb = nullptr, bool quiet = false);
+		const char* verb = nullptr, bool quiet = false, float crossBelow = 0.f);
 
 	// path length to an EQ position under the rules of an autonomous move (hazards, room); -1 if none
-	float PathLengthTo(const glm::vec3& eqPos) const;
+	float PathLengthTo(const glm::vec3& eqPos, float crossBelow = 0.f) const;
 	// is an (EQ X, EQ Y) spot inside the room boundary (or is there none)?
 	static bool InsideBoundary(const std::vector<glm::vec2>* boundary, const glm::vec2& eqXY);
 
@@ -145,9 +178,8 @@ private:
 	int FindSeekTarget(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const;
 	bool PlanSeek(const HazardSnapshot& snapshot, int seekIndex);
 
-	// score adjustments shared by escape and seek candidates
+	// score adjustment shared by escape and seek candidates (seek zones count through Assess)
 	float AnchorBonus(const glm::vec3& candidateEQ);
-	float SeekBonus(const HazardSnapshot& snapshot, const glm::vec3& candidateMesh) const;
 	void FinishMove(NavEndReason reason);
 	void TryResume();
 	// HazardMoveStarted/Finished, with a command state of our own (the nav command's may be gone by then)
@@ -171,6 +203,7 @@ private:
 	void LureProblem(const std::string& problem);    // log once until it changes
 
 	float Random01();
+	int ReactionDelayMs(int minMs, int maxMs);   // human-like reaction time in [minMs, maxMs]
 
 	HazardManager* m_manager;
 	bool m_enabled = false;
@@ -198,6 +231,12 @@ private:
 	std::string m_moveCommand;             // for the observer events' command state
 	bool m_moveIsSeek = false;
 	int m_moveRuleId = 0;
+	float m_moveCrossBelow = 0.f;          // hazards below this priority are crossed on purpose
+	Violation m_moveTargetViolation;       // how good the target was when planned: replan if it gets worse
+
+	// the last escape found no spot better than staying (every way out breaks a rule of higher priority):
+	// while that holds, seek zones are still looked after
+	bool m_escapeHeldByPriority = false;
 
 	// seek state
 	bool m_pendingSeek = false;

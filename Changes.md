@@ -15,6 +15,9 @@ Tell MQ2Nav which spawns to stay away from: `/nav avoid add "<name>" [hard=<n>] 
 **Seek zones, ground items, heal anchors**
 `/nav seek add "<name>" radius=<n> [soft=<n>] [arc=back]`: with autonomy on, move into (and stay in) a zone around a spawn, e.g. a safe circle or behind the boss. Avoid rules always win. `type=ground` makes avoid/seek rules match ground items. MQ2Heals keeps escape spots in heal range of an emergency heal target when it can.
 
+**Hazard priorities**
+`priority=<n>|inf` on avoid and seek rules (`/nav avoid|seek priority <rule> <n>` to change it): when rules conflict, the higher one wins. Autonomy stands in, or crosses, a hazard of lower priority to keep a rule of higher priority (e.g. stay next to the enchanter, priority 100, even inside a minor aura, priority 50), and only ever moves to a spot that is better than where you stand. Avoid rules default to `inf` (never entered), seek rules to 1. A spawn is tracked by only its newest avoid rule and newest seek rule, adding the same rule again replaces it, and `race=<id>` tells apart same-named spawns (a red and a green aura). Escapes from overlapping hazards look beyond all of them.
+
 **Chat triggers**
 `/nav trigger add "<chat text>" seek|avoid|enable|disable <rule> [for=<seconds>]`: switch a hazard rule when an emote or shout shows up, e.g. "stand in the circle now" / "get out of the circle". Supports `#*#` wildcards; `/nav trigger test` tries a line without the encounter.
 

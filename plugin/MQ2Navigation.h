@@ -120,6 +120,10 @@ struct DestinationInfo
 	// polygons overlapping this polygon of (EQ X, EQ Y) points. null = no boundary.
 	std::shared_ptr<const std::vector<glm::vec2>> boundary;
 
+	// hazard priority (set by hazard autonomy for its own moves): avoid hazards with a lower priority may be
+	// crossed, at a cost, and the destination may be inside one. 0 = only the hazards you're standing in.
+	float hazardCrossBelow = 0.f;
+
 	bool valid = false;
 };
 

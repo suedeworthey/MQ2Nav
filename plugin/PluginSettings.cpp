@@ -136,6 +136,10 @@ void LoadSettings(bool showMessage/* = true*/)
 	// hazard autonomy
 	settings.hazard_reaction_min_ms = std::max(0, LoadNumberSetting("HazardReactionMinMs", defaults.hazard_reaction_min_ms));
 	settings.hazard_reaction_max_ms = std::max(settings.hazard_reaction_min_ms, LoadNumberSetting("HazardReactionMaxMs", defaults.hazard_reaction_max_ms));
+	// Every save writes all settings, so the old default pair (250/1200) is in most INIs without anyone
+	// having chosen it. Move that untouched pair to the current default; any other value was chosen.
+	if (settings.hazard_reaction_min_ms == 250 && settings.hazard_reaction_max_ms == 1200)
+		settings.hazard_reaction_max_ms = defaults.hazard_reaction_max_ms;
 	settings.hazard_retarget_min_ms = std::max(0, LoadNumberSetting("HazardRetargetMinMs", defaults.hazard_retarget_min_ms));
 	settings.hazard_evade_soft = LoadBoolSetting("HazardEvadeSoft", defaults.hazard_evade_soft);
 	settings.hazard_trigger_from_players = LoadBoolSetting("HazardTriggerFromPlayers", defaults.hazard_trigger_from_players);
