@@ -3576,6 +3576,7 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off|pause|manual|vorpal|<mode>\ax - during those moves, pause your CWTN class plugin or switch it to that mode (default: pause; only if ${CWTN.Paused} is FALSE). It's put back as it was once you're clear of hazards (HazardCWTNRestoreMs).");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard despawnstop on|off\ax - stop an escape where it is once the hazard it flees despawns and you're in no other hazard (default on); off walks on to the safe spot. return= moves always finish.");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard inspect \"<name>\"\ax - compare every spawn with that name, property by property, to find what tells them apart");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard measure \"<name>\" [chat=<text>]\ax - log your distance to it whenever a buff or debuff lands or fades (or chat mentions it), to find its radius; \agoff\ax for a summary");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard thickness <ft>\ax, \ag/nav hazard map on|off\ax");
@@ -3918,6 +3919,21 @@ bool HazardManager::HandleCommand(const char* line)
 			m_overlayDirty = true;
 			nav::SaveSettings(false);
 			UpdateVisuals();
+			return true;
+		}
+
+		// /nav hazard despawnstop on|off: an escape stops once the hazard it flees despawns
+		if (!_stricmp(sub, "despawnstop"))
+		{
+			if (!ParseBool(arg, value))
+			{
+				WriteChatf(PLUGIN_MSG "Escapes %s when the hazard despawns. Usage: \ag/nav hazard despawnstop on|off\ax",
+					settings.hazard_escape_stop_on_despawn ? "\agstop\ax" : "\aywalk on to the safe spot\ax");
+				return true;
+			}
+			settings.hazard_escape_stop_on_despawn = value;
+			nav::SaveSettings(false);
+			SPDLOG_INFO("Hazard escapes {} when the hazard despawns", value ? "stop" : "walk on to the safe spot");
 			return true;
 		}
 

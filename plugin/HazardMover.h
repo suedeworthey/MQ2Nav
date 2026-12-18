@@ -231,6 +231,8 @@ private:
 	std::string m_moveCommand;             // for the observer events' command state
 	bool m_moveIsSeek = false;
 	int m_moveRuleId = 0;
+	uint32_t m_moveSpawnId = 0;            // the spawn (or ground item) an escape is fleeing; 0 if not known
+	bool m_moveIsReturn = false;           // heading for a rule's return= point rather than the nearest safe spot
 	float m_moveCrossBelow = 0.f;          // hazards below this priority are crossed on purpose
 	Violation m_moveTargetViolation;       // how good the target was when planned: replan if it gets worse
 

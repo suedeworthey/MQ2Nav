@@ -131,6 +131,9 @@ struct SettingsData
 
 	// also move when only inside the soft radius (preferred standoff)
 	bool hazard_evade_soft = false;
+	// an escape to the nearest safe spot stops where it is once the hazard it's fleeing despawns (or its rule
+	// is turned off) and you're in no other hazard; off: walk on to the spot. return= moves always finish.
+	bool hazard_escape_stop_on_despawn = true;
 
 	// triggers: also react to lines spoken by players (says, tells, emotes). Off: anyone could fire them.
 	bool hazard_trigger_from_players = false;

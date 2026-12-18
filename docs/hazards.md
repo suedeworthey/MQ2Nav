@@ -197,7 +197,7 @@ With autonomy on (`/nav hazard on`, saved per zone), MQ2Nav reacts to hazards ev
 4. While it moves you, anything else that steers you is paused (below), then resumed when you arrive.
 5. If you were navigating somewhere, that command is re-issued from where you are. If its target despawned in the meantime, it isn't.
 
-If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If no safe spot exists, it logs a warning, holds position and tries again a little later. A move that hasn't arrived after 15 seconds plus time for the length of the walk (rooted, stuck) is abandoned. A command interrupted more than 30 seconds ago isn't resumed.
+If the escape point becomes unsafe on the way (the hazard follows you, a new one appears), it picks another. If the hazard despawns on the way (or a trigger turns its rule off) and you're in no other hazard, you stop where you are, as a player would once the danger is gone, and the interrupted command resumes. `/nav hazard despawnstop off` walks on to the spot instead, e.g. for an aura that despawns and respawns in the same place. Moves to a [return point](#return-points) always finish. If no safe spot exists, it logs a warning, holds position and tries again a little later. A move that hasn't arrived after 15 seconds plus time for the length of the walk (rooted, stuck) is abandoned. A command interrupted more than 30 seconds ago isn't resumed.
 
 With *Also move when only inside the soft radius* on, the escape spot is outside the soft radius too.
 
@@ -347,6 +347,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardReactionMinMs` / `HazardReactionMaxMs` | 250 / 1000 | Random reaction time before moving. Most reactions land about a third of the way from min to max; a few take nearly the max. An INI still holding the old default pair 250 / 1200 is moved to 250 / 1000 |
     | `HazardRetargetMinMs` | 1500 | Minimum time between autonomous moves (being inside a hard radius overrides it) |
     | `HazardEvadeSoft` | 0 | Also move when only inside the soft radius |
+    | `HazardEscapeStopOnDespawn` | 1 | Stop an escape where it is once the hazard it flees despawns and you're in no other hazard (`/nav hazard despawnstop on|off`). Moves to a return point always finish |
     | `HazardCandidateCount` | 12 | Escape points considered |
     | `HazardCandidateRandomWeight` | 0.15 | How much randomness goes into the choice |
     | `HazardOtherHazardWeight` | 0.5 | Preference for spots away from other hazards |

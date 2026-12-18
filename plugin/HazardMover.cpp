@@ -610,6 +610,29 @@ void HazardMover::OnPulse()
 			return;
 		}
 
+		// the hazard we're fleeing is gone (despawned, or its rule turned off): with nothing else to get out
+		// of, stop here instead of walking on to a spot picked for a hazard that isn't there any more.
+		// A return= move still finishes: the camp or the raid is where the player wants to be anyway.
+		if (settings.hazard_escape_stop_on_despawn && !m_moveIsReturn)
+		{
+			const bool fledGone = std::none_of(snapshot->hazards.begin(), snapshot->hazards.end(),
+				[&](const HazardEntry& h)
+				{
+					return h.mode == HazardMode::Avoid && h.ruleId == m_moveRuleId
+						&& (m_moveSpawnId == 0 || h.spawnId == m_moveSpawnId);
+				});
+			if (fledGone)
+			{
+				bool breach = false;
+				if (FindHazardToEscape(*snapshot, meshPos, &breach) < 0)
+				{
+					SPDLOG_INFO("Hazard: '{}' is gone, stopping", m_moveHazardName);
+					AbortMove(NavEndReason::Reached);
+					return;
+				}
+			}
+		}
+
 		// the escape point became worse (the hazard moved onto it, or a new one appeared): pick another
 		if (targetWorse)
 		{
@@ -783,7 +806,11 @@ bool HazardMover::PlanAndStart(const HazardSnapshot& snapshot, int hazardIndex, 
 
 	m_lastFailedSpawnId = 0;
 	m_escapeHeldByPriority = false;
-	return BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength, nullptr, false, here.worst);
+	const uint32_t spawnId = hazard.spawnId; // (BeginMove may publish a new snapshot)
+	if (!BeginMove(best.eqPos, hazard.name, false, hazard.ruleId, best.pathLength, nullptr, false, here.worst))
+		return false;
+	m_moveSpawnId = spawnId;
+	return true;
 }
 
 bool HazardMover::IsUnsafeSpot(const HazardSnapshot& snapshot, const glm::vec3& meshPos) const
@@ -901,7 +928,12 @@ bool HazardMover::ResolveReturnPoint(const HazardSnapshot& snapshot, const Hazar
 bool HazardMover::PlanReturn(const HazardSnapshot& snapshot, int hazardIndex, const HazardReturn& ret)
 {
 	const HazardEntry& hazard = snapshot.hazards[hazardIndex];
-	return PlanReturnTo(snapshot, ret, hazard.name, hazard.ruleId, hazard.ruleId, "escaping to the nearest safe spot");
+	const uint32_t spawnId = hazard.spawnId;
+	if (!PlanReturnTo(snapshot, ret, hazard.name, hazard.ruleId, hazard.ruleId, "escaping to the nearest safe spot"))
+		return false;
+	m_moveSpawnId = spawnId;
+	m_moveIsReturn = true;
+	return true;
 }
 
 bool HazardMover::PlanReturnTo(const HazardSnapshot& snapshot, const HazardReturn& ret, const std::string& label,
@@ -1275,6 +1307,8 @@ bool HazardMover::BeginMove(const glm::vec3& eqTarget, const std::string& hazard
 	m_moveHazardName = hazardName;
 	m_moveIsSeek = seek;
 	m_moveRuleId = ruleId;
+	m_moveSpawnId = 0;      // set by the caller once the move has started
+	m_moveIsReturn = false;
 	m_moveCrossBelow = crossBelow;
 	if (auto snapshot = GetHazardSnapshot())
 		m_moveTargetViolation = Assess(*snapshot, glm::vec3{ eqTarget.x, eqTarget.z, eqTarget.y });
@@ -1682,6 +1716,10 @@ void HazardMover::DebugUI()
 				"the way from min to max; a few take nearly the max. Time outside a seek zone counts towards it.");
 		changed |= ImGui::DragInt("Min time between moves (ms)", &settings.hazard_retarget_min_ms, 10.f, 0, 10000);
 		changed |= ImGui::Checkbox("Also move when only inside the soft radius", &settings.hazard_evade_soft);
+		changed |= ImGui::Checkbox("Stop escaping when the hazard despawns", &settings.hazard_escape_stop_on_despawn);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("On: an escape stops where it is once the hazard it flees is gone and you're in no other hazard.\n"
+				"Off: walk on to the safe spot. Moves to a rule's return= point always finish.");
 		changed |= ImGui::DragInt("Escape points to consider", &settings.hazard_candidate_count, 0.2f, 4, 64);
 		changed |= ImGui::DragFloat("Randomness", &settings.hazard_candidate_random_weight, 0.01f, 0.f, 2.f, "%.2f");
 		changed |= ImGui::DragFloat("Prefer distance from other hazards", &settings.hazard_other_hazard_weight, 0.05f, 0.f, 5.f, "%.2f");
