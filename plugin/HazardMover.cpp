@@ -92,12 +92,37 @@ CwtnPauseState GetCwtnPauseState()
 	return CwtnPauseState::Unknown;
 }
 
+// ${CWTN.ModeID}: the mode number the CWTN plugin is in, or -1 if it can't be read
+int GetCwtnModeId()
+{
+	char buffer[MAX_STRING] = "${CWTN.ModeID}";
+	ParseMacroData(buffer, MAX_STRING);
+	if (!buffer[0] || !IsNumber(buffer))
+		return -1;
+	return GetIntFromString(buffer, -1);
+}
+
+std::string ReplaceToken(std::string text, const std::string& token, const std::string& value)
+{
+	for (size_t pos = text.find(token); pos != std::string::npos; pos = text.find(token, pos + value.size()))
+		text.replace(pos, token.size(), value);
+	return text;
+}
+
 std::string ReplaceClass(std::string text, const std::string& classCode)
 {
-	const std::string token = "{class}";
-	for (size_t pos = text.find(token); pos != std::string::npos; pos = text.find(token, pos + classCode.size()))
-		text.replace(pos, token.size(), classCode);
-	return text;
+	return ReplaceToken(std::move(text), "{class}", classCode);
+}
+
+// your class's three-letter code in lower case (war, enc, ...), or empty
+std::string MyClassCode()
+{
+	if (!pLocalPlayer || !pEverQuest)
+		return {};
+	const char* code = pEverQuest->GetClassThreeLetterCode(static_cast<EQClass>(pLocalPlayer->GetClass()));
+	std::string classCode = code ? code : "";
+	std::transform(classCode.begin(), classCode.end(), classCode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return classCode;
 }
 
 } // namespace
@@ -132,6 +157,7 @@ void HazardMover::Shutdown()
 		RunEndCommands();
 		DispatchMoveEvent(nav::NavObserverEvent::HazardMoveFinished);
 	}
+	RestoreCwtn("MQ2Nav unloading");
 
 	m_endedConn.Disconnect();
 	m_keyConn.Disconnect();
@@ -153,6 +179,7 @@ void HazardMover::OnBeginZone()
 	// resumed and observers get their HazardMoveFinished.
 	if (m_moveActive)
 		FinishMove(NavEndReason::Canceled);
+	RestoreCwtn("zoning");
 	m_moveDest.reset();
 	m_finishPending = false;
 	m_resume.reset();
@@ -175,6 +202,8 @@ void HazardMover::SetEnabled(bool enabled)
 	// A lure isn't part of autonomy and keeps going.
 	if (m_moveActive && !m_finishPending && !IsLureActive())
 		AbortMove(NavEndReason::Canceled);
+	if (!IsLureActive())
+		RestoreCwtn("autonomy off");
 }
 
 const char* HazardMover::GetStateName() const
@@ -333,6 +362,9 @@ void HazardMover::OnPulse()
 		if (!HandleLureMoveEnded(m_finishReason))
 			FinishMove(m_finishReason);
 	}
+
+	// put the CWTN plugin back once clear of hazards (whether or not autonomy is on: a lure overrides it too)
+	UpdateCwtnRestore(clock::now());
 
 	if (m_resumePending)
 	{
@@ -1437,7 +1469,6 @@ void HazardMover::RunStartCommands()
 	auto& settings = nav::GetSettings();
 
 	m_pausedMacro = false;
-	m_pausedCwtn = false;
 
 	if (settings.hazard_pause_macro && gMacroBlock && !gMacroBlock->Paused)
 	{
@@ -1445,40 +1476,7 @@ void HazardMover::RunStartCommands()
 		m_pausedMacro = true;
 	}
 
-	if (settings.hazard_pause_cwtn && pLocalPlayer && pEverQuest)
-	{
-		const char* code = pEverQuest->GetClassThreeLetterCode(static_cast<EQClass>(pLocalPlayer->GetClass()));
-		std::string classCode = code ? code : "";
-		std::transform(classCode.begin(), classCode.end(), classCode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-		// Only pause it when we know it's running: if the player already paused it (or we can't tell),
-		// resuming it afterwards would un-pause it behind their back.
-		const char* pluginName = CwtnPluginName(classCode);
-		if (pluginName && IsPluginLoaded(pluginName))
-		{
-			switch (GetCwtnPauseState())
-			{
-			case CwtnPauseState::Running:
-				m_cwtnClass = classCode;
-				RunCommandList(ReplaceClass(settings.hazard_cwtn_pause_command, classCode));
-				m_pausedCwtn = true;
-				break;
-
-			case CwtnPauseState::Unknown:
-				if (!m_warnedCwtnUnknown)
-				{
-					SPDLOG_WARN("Hazard autonomy: {} is loaded but ${{CWTN.Paused}} isn't TRUE/FALSE, so it isn't paused during hazard moves (/nav hazard cwtn off hides this)",
-						pluginName);
-					m_warnedCwtnUnknown = true;
-				}
-				break;
-
-			case CwtnPauseState::Paused:
-				break;
-			}
-		}
-	}
-
+	OverrideCwtn();
 	RunCommandList(settings.hazard_move_start_commands);
 }
 
@@ -1488,17 +1486,152 @@ void HazardMover::RunEndCommands()
 
 	RunCommandList(settings.hazard_move_end_commands);
 
-	if (m_pausedCwtn)
-	{
-		RunCommandList(ReplaceClass(settings.hazard_cwtn_resume_command, m_cwtnClass));
-		m_pausedCwtn = false;
-	}
+	// the CWTN plugin is put back later, once you're clear of hazards (UpdateCwtnRestore)
+	m_cwtnClearSince = {};
 
 	if (m_pausedMacro)
 	{
 		EzCommand("/mqpause off");
 		m_pausedMacro = false;
 	}
+}
+
+void HazardMover::OverrideCwtn()
+{
+	auto& settings = nav::GetSettings();
+	m_cwtnClearSince = {};
+	if (m_cwtn.active || !settings.hazard_pause_cwtn)
+		return; // still overridden from an earlier move: what it was before that is what gets restored
+
+	const std::string classCode = MyClassCode();
+	const char* pluginName = CwtnPluginName(classCode);
+	if (!pluginName || !IsPluginLoaded(pluginName))
+		return;
+
+	// Only touch it when we know it's running: if the player paused it (or we can't tell), changing it and
+	// putting it "back" afterwards would undo the player's choice.
+	switch (GetCwtnPauseState())
+	{
+	case CwtnPauseState::Paused:
+		return;
+
+	case CwtnPauseState::Unknown:
+		if (!m_warnedCwtnUnknown)
+		{
+			SPDLOG_WARN("Hazard autonomy: {} is loaded but ${{CWTN.Paused}} isn't TRUE/FALSE, so it's left alone during hazard moves (/nav hazard cwtn off hides this)",
+				pluginName);
+			m_warnedCwtnUnknown = true;
+		}
+		return;
+
+	case CwtnPauseState::Running:
+		break;
+	}
+
+	CwtnOverride cwtn;
+	cwtn.classCode = classCode;
+
+	if (settings.hazard_cwtn_action == nav::kCwtnActionPause)
+	{
+		RunCommandList(ReplaceClass(settings.hazard_cwtn_pause_command, classCode));
+		cwtn.paused = true;
+	}
+	else
+	{
+		const int mode = GetCwtnModeId();
+		if (mode < 0)
+		{
+			if (!m_warnedCwtnUnknown)
+			{
+				SPDLOG_WARN("Hazard autonomy: ${{CWTN.ModeID}} can't be read, so {} isn't switched to {} during hazard moves",
+					pluginName, nav::CwtnActionToString(settings.hazard_cwtn_action));
+				m_warnedCwtnUnknown = true;
+			}
+			return;
+		}
+		if (mode == settings.hazard_cwtn_action)
+			return; // already in that mode: nothing to switch, nothing to put back
+
+		RunCommandList(ReplaceToken(ReplaceClass(settings.hazard_cwtn_mode_command, classCode),
+			"{mode}", std::to_string(settings.hazard_cwtn_action)));
+		cwtn.previousMode = mode;
+		cwtn.setMode = settings.hazard_cwtn_action;
+	}
+
+	cwtn.active = true;
+	m_cwtn = cwtn;
+	SPDLOG_DEBUG("Hazard: {} {} for hazard moves", pluginName, cwtn.paused ? "paused"
+		: fmt::format("switched from mode {} to {}", cwtn.previousMode, cwtn.setMode));
+}
+
+void HazardMover::RestoreCwtn(const char* why)
+{
+	if (!m_cwtn.active)
+		return;
+
+	const CwtnOverride cwtn = m_cwtn;
+	m_cwtn = {};
+	m_cwtnClearSince = {};
+
+	// the plugin may be gone (unloaded, or a different character), or the player may have changed it
+	// meanwhile: then their choice stands
+	const char* pluginName = CwtnPluginName(cwtn.classCode);
+	if (!pluginName || !IsPluginLoaded(pluginName) || cwtn.classCode != MyClassCode())
+		return;
+
+	auto& settings = nav::GetSettings();
+	if (cwtn.paused)
+	{
+		if (GetCwtnPauseState() == CwtnPauseState::Paused)
+		{
+			RunCommandList(ReplaceClass(settings.hazard_cwtn_resume_command, cwtn.classCode));
+			SPDLOG_DEBUG("Hazard: {} resumed ({})", pluginName, why);
+		}
+		return;
+	}
+
+	if (cwtn.previousMode >= 0)
+	{
+		const int mode = GetCwtnModeId();
+		if (mode != cwtn.setMode)
+		{
+			SPDLOG_INFO("Hazard: {} was switched to mode {} by someone else meanwhile, leaving it", pluginName, mode);
+			return;
+		}
+		RunCommandList(ReplaceToken(ReplaceClass(settings.hazard_cwtn_mode_command, cwtn.classCode),
+			"{mode}", std::to_string(cwtn.previousMode)));
+		SPDLOG_DEBUG("Hazard: {} back to mode {} ({})", pluginName, cwtn.previousMode, why);
+	}
+}
+
+void HazardMover::UpdateCwtnRestore(clock::time_point now)
+{
+	if (!m_cwtn.active)
+		return;
+
+	// Clear: no hazard move running, about to start, or waiting to finish; and not in a hazard autonomy
+	// would get you out of (one you stand in on purpose, see m_escapeHeldByPriority, counts as clear).
+	bool clear = !m_moveActive && !m_finishPending && m_state == State::Idle && !IsLureActive();
+	if (clear && nav::ValidIngame(true) && !gZoning)
+	{
+		if (auto snapshot = GetHazardSnapshot())
+		{
+			bool breach = false;
+			if (FindHazardToEscape(*snapshot, PlayerMeshPosition(), &breach) >= 0 && !m_escapeHeldByPriority)
+				clear = false;
+		}
+	}
+
+	if (!clear)
+	{
+		m_cwtnClearSince = {};
+		return;
+	}
+
+	if (m_cwtnClearSince == clock::time_point{})
+		m_cwtnClearSince = now;
+	if (now - m_cwtnClearSince >= std::chrono::milliseconds(nav::GetSettings().hazard_cwtn_restore_ms))
+		RestoreCwtn("clear of hazards");
 }
 
 //----------------------------------------------------------------------------
@@ -1540,9 +1673,33 @@ void HazardMover::DebugUI()
 		changed |= ImGui::DragInt("Back off after manual movement (ms)", &settings.hazard_manual_input_suppress_ms, 10.f, 0, 30000);
 		ImGui::Separator();
 		changed |= ImGui::Checkbox("Pause the running macro while moving", &settings.hazard_pause_macro);
-		changed |= ImGui::Checkbox("Pause the CWTN class plugin while moving", &settings.hazard_pause_cwtn);
+		changed |= ImGui::Checkbox("Hold off the CWTN class plugin while moving", &settings.hazard_pause_cwtn);
+		{
+			// pause, or a mode: manual (0), vorpal (3), or another mode number
+			const char* actions[] = { "pause", "manual (mode 0)", "vorpal (mode 3)", "other mode" };
+			int selected = settings.hazard_cwtn_action == nav::kCwtnActionPause ? 0
+				: settings.hazard_cwtn_action == nav::kCwtnModeManual ? 1
+				: settings.hazard_cwtn_action == nav::kCwtnModeVorpal ? 2 : 3;
+			if (ImGui::Combo("CWTN plugin during moves", &selected, actions, IM_ARRAYSIZE(actions)))
+			{
+				settings.hazard_cwtn_action = selected == 0 ? nav::kCwtnActionPause
+					: selected == 1 ? nav::kCwtnModeManual
+					: selected == 2 ? nav::kCwtnModeVorpal
+					: std::max(settings.hazard_cwtn_action, 1);
+				changed = true;
+			}
+			if (selected == 3)
+				changed |= ImGui::SliderInt("CWTN mode", &settings.hazard_cwtn_action, 0, nav::kCwtnModeMax);
+			if (m_cwtn.active)
+				ImGui::TextDisabled("CWTN plugin is %s; restored once clear of hazards", m_cwtn.paused ? "paused"
+					: fmt::format("in mode {} (was {})", m_cwtn.setMode, m_cwtn.previousMode).c_str());
+		}
+		changed |= ImGui::DragInt("Restore CWTN after clear for (ms)", &settings.hazard_cwtn_restore_ms, 10.f, 0, 30000);
 		changed |= InputString("CWTN pause command", settings.hazard_cwtn_pause_command);
 		changed |= InputString("CWTN resume command", settings.hazard_cwtn_resume_command);
+		changed |= InputString("CWTN mode command", settings.hazard_cwtn_mode_command);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("{class} = your class code, {mode} = the mode number");
 		changed |= InputString("Extra start commands", settings.hazard_move_start_commands);
 		changed |= InputString("Extra end commands", settings.hazard_move_end_commands);
 		ImGui::TextDisabled("Commands are ';'-separated. {class} = your class code (war, enc, ...).");

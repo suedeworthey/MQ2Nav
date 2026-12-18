@@ -9,7 +9,7 @@ tags:
 
 <!--cmd-syntax-start-->
 ```eqcommand
-/nav avoid add "<name>" [type=<type>] [race=<id>] [hard=<n>|rampage] [soft=<n>|rampage] [arc=<arc>] [inside=flee|hold] [return=<where>] [priority=<n>|inf] [sticky=on|off]
+/nav avoid add "<name>" [type=<type>] [race=<id>] [where=<Member>=<value>] [hard=<n>|rampage] [soft=<n>|rampage] [arc=<arc>] [inside=flee|hold] [return=<where>] [priority=<n>|inf] [sticky=on|off]
 /nav avoid return <id|"name"> <where>|none
 /nav avoid priority <id|"name"> <n>|inf|default
 /nav avoid remove <id|"name">
@@ -31,6 +31,7 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 |---|---|
 | `add "<name>"` | Avoid every spawn whose name contains `<name>` (case-insensitive). Quote names with spaces. Adding a rule with the same name, type and race again replaces it. A spawn is only tracked by its newest matching avoid rule. |
 | `race=<id>` | Only match spawns of this race, to tell apart same-named spawns such as a red and a green aura. `list` shows each tracked spawn's race. |
+| `where=<Member>=<value>` | Only match spawns whose `${Spawn[...].<Member>}` equals the value (`!=`: differs, `~`: contains; case-insensitive). Checked while tracked, so a spawn that changes moves to the rule it matches now. `/nav hazard inspect "<name>"` shows which members differ between same-named spawns. |
 | `priority=<n>` | When rules conflict, the higher priority wins: autonomy may stand in or cross this hazard to keep a rule of higher priority. A number from 1 up, or `inf` (default): never. See [Priorities](hazards.md#priorities). |
 | `type=<type>` | Only match this spawn type: `any` (default), `npc`, `pc`, `pet`, `mercenary`, `untargetable`, `aura`, `object`, `chest`, `trap`, `trigger`, `timer`, `banner`, `campfire`, `corpse`, `mount`, `flyer`, `item`. `type=ground` matches ground items instead of spawns. |
 | `hard=<n>` | Never enter this radius. Default 15. `radius=` is the same. `rampage` = your melee range to the spawn + 5. |

@@ -150,8 +150,15 @@ struct SettingsData
 	// Extra commands are ';'-separated. {class} is replaced by your class code (war, enc, ...).
 	bool hazard_pause_macro = true;               // /mqpause on|off (only if a macro is running)
 	bool hazard_pause_cwtn = true;                // CWTN class plugin (only if MQ2<class> is loaded)
+	// what to do with it (HazardCWTNAction): kCwtnActionPause, or switch it to this mode (0 = manual,
+	// 3 = vorpal) and back to the mode it was in afterwards
+	int hazard_cwtn_action = -1;
 	std::string hazard_cwtn_pause_command = "/{class} pause on";
 	std::string hazard_cwtn_resume_command = "/{class} pause off";
+	std::string hazard_cwtn_mode_command = "/{class} mode {mode}";
+	// the CWTN plugin is put back once no hazard move is running or about to start, and you've been out of
+	// hazards for this long (so a string of moves doesn't toggle it back and forth)
+	int hazard_cwtn_restore_ms = 1000;
 	std::string hazard_move_start_commands = "/squelch /stick off;/squelch /moveto off;/squelch /afollow off";
 	std::string hazard_move_end_commands;
 };
@@ -168,5 +175,14 @@ bool ParseIniCommand(const char* command);
 
 // Read a setting string into the buffer
 bool ReadIniSetting(const char* keyName, char* pBuffer, size_t length);
+
+// HazardCWTNAction: pause the CWTN class plugin, or switch it to a mode (CWTN numbers: 0 manual, 3 vorpal)
+constexpr int kCwtnActionPause = -1;
+constexpr int kCwtnModeManual = 0;
+constexpr int kCwtnModeVorpal = 3;
+constexpr int kCwtnModeMax = 20;
+// "pause", "manual", "vorpal" or a mode number
+bool ParseCwtnAction(std::string_view text, int& action);
+std::string CwtnActionToString(int action);
 
 } // namespace nav

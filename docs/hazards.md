@@ -125,14 +125,23 @@ Change a rule's priority with `/nav avoid priority <id|"name"> <n|inf|default>` 
 
 A spawn is tracked by at most **one avoid rule and one seek rule**: the newest rule that matches it. If you add a second avoid rule that also matches a PC, the new one replaces the old one for that PC; the rings don't stack. (An avoid rule on a boss's front and a seek rule behind it still work together.) Adding a rule with the same name, type and race as an existing one replaces that rule, keeping its id.
 
-Some encounters use spawns with the same name that must be treated differently, e.g. a red aura to avoid and a green one to stand in. `race=<id>` only matches spawns of that race:
+Some encounters use spawns with the same name that must be treated differently, e.g. a red aura to avoid and a green one to stand in. First find out what tells them apart: with both up, run
 
 ```eqcommand
-/nav avoid add "Swirling Aura" race=127 hard=15
-/nav seek add "Swirling Aura" race=128 radius=10
+/nav hazard inspect "Swirling Aura"
 ```
 
-`/nav avoid list` and `/nav seek list` show the race of every spawn they track, so you can see whether the two kinds differ by race. (If they share a race too, tell us what does differ, e.g. size or texture.)
+It lists every spawn with that name (id and distance, so you can tell which is which) and compares them on about 45 `${Spawn}` properties (race, body, height, light, actor definition, equipment textures, surname, ...), showing only the ones that differ. Then match on one of them:
+
+* `race=<id>`: only spawns of that race.
+* `where=<Member>=<value>`: any `${Spawn}` member, compared case-insensitively. `!=` for "not", `~` for "contains". Quote it if the value has spaces.
+
+```eqcommand
+/nav avoid add "Swirling Aura" where=ActorDef~RED hard=15
+/nav seek add "Swirling Aura" where=ActorDef~GREEN radius=10
+```
+
+These conditions are checked all the time while a spawn is tracked (not only when it's first matched), so an aura that turns from green to red is dropped by the seek rule and picked up by the avoid rule within about a second. `/nav avoid list` also shows each tracked spawn's race.
 
 ### Overlapping hazards
 
@@ -230,7 +239,7 @@ While you're inside the active room, autonomous moves (escapes, return points, s
 |---|---|---|
 | Extra start commands | `/squelch /stick off;/squelch /moveto off;/squelch /afollow off` | Run when the move starts |
 | Pause the running macro | on | `/mqpause on`, then `/mqpause off` (only if a macro is running and wasn't already paused) |
-| Pause the CWTN class plugin | on | `/{class} pause on`, then `/{class} pause off`, only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` is FALSE. Toggle with `/nav hazard cwtn on|off`. |
+| Hold off the CWTN class plugin | pause | Only if your class's CWTN plugin (MQ2War, MQ2Cleric, MQ2Bard, MQ2Eskay, ...) is loaded and `${CWTN.Paused}` is FALSE. `/nav hazard cwtn pause` pauses it (`/{class} pause on`); `manual` or `vorpal` (or any mode number) switches it to that mode instead (`/{class} mode 0`, `/{class} mode 3`). It's put back as it was (resumed, or back to the mode `${CWTN.ModeID}` showed) once no hazard move is running or about to start and you've been clear of hazards for `HazardCWTNRestoreMs` (1000 ms), so a string of moves doesn't switch it back and forth. `/nav hazard cwtn off` leaves it alone. |
 | Extra end commands | (none) | Run when the move ends |
 
 `{class}` is your three-letter class code in lower case (`war`, `enc`, ...). Commands are `;`-separated. Edit them in the Tools tab or with `/nav ini`.
@@ -239,7 +248,7 @@ While you're inside the active room, autonomous moves (escapes, return points, s
     Nav can't know who you were sticking to or following, so it only turns them off. Plugins like MQ2AFNuke re-stick on their own. For plain follow setups, put the command in *Extra end commands*, e.g. `/afollow spawn Leadername`.
 
 !!! note "CWTN plugins"
-    The CWTN class plugins provide the `CWTN` TLO, and nav reads `${CWTN.Paused}` before the move. If you paused the plugin yourself, nav leaves it paused and doesn't resume it afterwards. If `${CWTN.Paused}` isn't TRUE or FALSE (for example, the TLO isn't there yet), nav can't tell, so it leaves the plugin alone and warns once. The pause commands (`/brd`, `/clr`, `/enc ... pause on|off`) match the CWTN command references on RedGuides; change `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if yours differ, or turn the whole thing off with `/nav hazard cwtn off`.
+    The CWTN class plugins provide the `CWTN` TLO, and nav reads `${CWTN.Paused}` (and `${CWTN.ModeID}` when switching modes) before the move. If you paused the plugin yourself, nav leaves it alone. If you unpause it or pick another mode while nav has it, your choice stands: nav doesn't put it "back". It's also put back right away when you zone, turn autonomy off, or unload MQ2Nav. Mode numbers are the CWTN ones (0 Manual, 1 Assist, 2 Chase, 3 Vorpal, ...); the command is `HazardCWTNModeCommand` (`/{class} mode {mode}`). If `${CWTN.Paused}` isn't TRUE or FALSE (for example, the TLO isn't there yet), nav can't tell, so it leaves the plugin alone and warns once. The pause commands (`/brd`, `/clr`, `/enc ... pause on|off`) match the CWTN command references on RedGuides; change `HazardCWTNPauseCommand` / `HazardCWTNResumeCommand` if yours differ, or turn the whole thing off with `/nav hazard cwtn off`.
 
 **MQ2AFNuke** and **MQ2Heals** recognise autonomous moves directly. While one is in progress they don't pull, stick, chase, navigate or start casts. They pick up where they left off afterwards.
 
@@ -337,7 +346,10 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | `HazardStopSuppressMs` | 3000 | Back-off after `/nav stop` of an autonomous move |
     | `HazardManualInputSuppressMs` | 2000 | Back-off after manual movement |
     | `HazardPauseMacro` | 1 | `/mqpause` a running macro during the move |
-    | `HazardPauseCWTN` | 1 | Pause the CWTN class plugin during the move (`/nav hazard cwtn on|off`) |
+    | `HazardPauseCWTN` | 1 | Hold off the CWTN class plugin during the move (`/nav hazard cwtn on|off`) |
+    | `HazardCWTNAction` | pause | What holding off means: `pause`, `manual`, `vorpal` or a mode number |
+    | `HazardCWTNRestoreMs` | 1000 | How long you must be clear of hazards before the CWTN plugin is put back as it was |
+    | `HazardCWTNModeCommand` | `/{class} mode {mode}` | Command that switches the CWTN mode; `{class}` is your class code (e.g. `war`), `{mode}` the number |
     | `HazardCWTNPauseCommand` | `/{class} pause on` | |
     | `HazardCWTNResumeCommand` | `/{class} pause off` | |
     | `HazardMoveStartCommands` | stick/moveto/afollow off | `;`-separated |
@@ -365,7 +377,7 @@ Room1=Arena|-1250.00 830.00 12.00,-1250.00 1010.00 12.00,-1080.00 1010.00 12.00,
 ActiveRoom=Arena
 ```
 
-Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none), priority (optional; `default`, `inf` or a number), race (optional). Trigger fields: action, target rule name (for `lure`: the lure), seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Room: name, then corners as `y x z`, comma-separated. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence, and the temporary rules a lure adds, never appear here.
+Rule fields: mode (`avoid` or `seek`), name, type (`ground` for ground items), hard (seek: radius), soft, arc center, arc width, inside, sticky, enabled, return point (optional; empty = none), priority (optional; `default`, `inf` or a number), race (optional), where (optional). Trigger fields: action, target rule name (for `lure`: the lure), seconds (0 = permanent), only (`any`, `avoid` or `seek`), chat text. Room: name, then corners as `y x z`, comma-separated. Prefer the commands or the panel over hand-editing. Rules added by other plugins without persistence, and the temporary rules a lure adds, never appear here.
 
 ## Limits and troubleshooting
 

@@ -566,15 +566,152 @@ bool HazardManager::RuleMatches(const HazardRule& rule, PlayerClient* pSpawn) co
 	if (rule.spawnType != -1 && spawnType != rule.spawnType)
 		return false;
 
-	// race=: tells apart spawns that share a name (e.g. a red and a green aura)
-	if (rule.race >= 0 && pSpawn->GetRace() != rule.race)
-		return false;
-
 	// a dead hazard isn't one ("Lord Boss's corpse" still contains "Lord Boss"), unless type=corpse
 	if (rule.spawnType == -1 && spawnType == static_cast<int>(CORPSE))
 		return false;
 
+	return FiltersMatch(rule, pSpawn);
+}
+
+bool HazardManager::FiltersMatch(const HazardRule& rule, PlayerClient* pSpawn) const
+{
+	// race=: tells apart spawns that share a name (e.g. a red and a green aura)
+	if (rule.race >= 0 && pSpawn->GetRace() != rule.race)
+		return false;
+
+	// where=: any spawn property, read through the ${Spawn} TLO
+	if (!rule.whereMember.empty())
+	{
+		char buffer[MAX_STRING] = { 0 };
+		strcpy_s(buffer, fmt::format("${{Spawn[id {}].{}}}", pSpawn->SpawnID, rule.whereMember).c_str());
+		ParseMacroData(buffer, MAX_STRING);
+
+		const std::string_view value{ buffer };
+		if (rule.whereOp == "~")
+			return mq::ci_find_substr(value, rule.whereValue) != -1;
+		const bool equal = mq::ci_equals(value, rule.whereValue);
+		return rule.whereOp == "!=" ? !equal : equal;
+	}
 	return true;
+}
+
+bool HazardManager::ParseWhere(std::string_view text, HazardRule& rule, std::string& error)
+{
+	while (!text.empty() && text.front() == '"') text.remove_prefix(1);
+	while (!text.empty() && text.back() == '"') text.remove_suffix(1);
+
+	size_t pos = text.find("!=");
+	size_t opLen = 2;
+	std::string op = "!=";
+	if (pos == std::string_view::npos)
+	{
+		pos = text.find_first_of("=~");
+		opLen = 1;
+		op = pos == std::string_view::npos ? "" : std::string(1, text[pos]);
+	}
+	if (pos == std::string_view::npos || pos == 0)
+	{
+		error = fmt::format("bad where '{}' (<Member>=<value>, <Member>!=<value> or <Member>~<value>, e.g. where=ActorDef=RED_AURA)", text);
+		return false;
+	}
+
+	std::string member{ text.substr(0, pos) };
+	std::string value{ text.substr(pos + opLen) };
+	// it ends up in ${Spawn[id N].<member>} and in the rule's INI line
+	if (member.find_first_of("${}| ") != std::string::npos || value.find('|') != std::string::npos)
+	{
+		error = fmt::format("bad where '{}': the member can't contain $ {{ }} | or spaces, the value can't contain |", text);
+		return false;
+	}
+
+	rule.where = std::string(text);
+	rule.whereMember = std::move(member);
+	rule.whereOp = std::move(op);
+	rule.whereValue = std::move(value);
+	return true;
+}
+
+void HazardManager::InspectSpawns(std::string_view pattern) const
+{
+	if (pattern.empty())
+	{
+		SPDLOG_ERROR("Usage: /nav hazard inspect \"<name>\"");
+		return;
+	}
+
+	std::vector<PlayerClient*> spawns;
+	for (PlayerClient* pSpawn = pSpawnManager ? pSpawnManager->FirstSpawn : nullptr; pSpawn; pSpawn = pSpawn->GetNext())
+	{
+		if (pSpawn == pLocalPlayer || pSpawn == pControlledPlayer)
+			continue;
+		if (mq::ci_find_substr(pSpawn->Name, pattern) != -1 || mq::ci_find_substr(pSpawn->DisplayedName, pattern) != -1)
+			spawns.push_back(pSpawn);
+	}
+	if (spawns.empty())
+	{
+		WriteChatf(PLUGIN_MSG "No spawn matches \ay%.*s\ax.", static_cast<int>(pattern.size()), pattern.data());
+		return;
+	}
+	constexpr size_t kMaxSpawns = 8;
+	if (spawns.size() > kMaxSpawns)
+		spawns.resize(kMaxSpawns);
+
+	// ${Spawn} members that can tell look-alikes apart (position, distance and health aren't useful)
+	static const char* kMembers[] = {
+		"Name", "CleanName", "Surname", "Title", "Suffix", "Type", "Race", "Race.ID", "Body", "Class", "Gender",
+		"Level", "Height", "MaxRange", "Light", "ActorDef", "Animation", "Holding", "Look", "State", "StandState",
+		"PlayerState", "SpawnStatus", "Targetable", "Named", "Aggressive", "IsSummoned", "TemporaryPet", "Owner",
+		"Master", "Mount", "Deity", "Guild", "ConColor", "Primary", "Secondary", "Casting",
+		"Equipment[0]", "Equipment[1]", "Equipment[2]", "Equipment[3]", "Equipment[4]", "Equipment[5]",
+		"Equipment[6]", "Equipment[7]", "Equipment[8]",
+	};
+
+	glm::vec3 me = GetMyPosition();
+	WriteChatf(PLUGIN_MSG "\ao%d spawn(s)\ax match \ay%.*s\ax:", static_cast<int>(spawns.size()),
+		static_cast<int>(pattern.size()), pattern.data());
+	for (PlayerClient* pSpawn : spawns)
+	{
+		float dist = glm::distance(glm::vec2(me.x, me.y), glm::vec2(pSpawn->X, pSpawn->Y));
+		WriteChatf(PLUGIN_MSG "  \at%u\ax %s, dist \ag%.1f\ax", pSpawn->SpawnID, pSpawn->DisplayedName, dist);
+	}
+
+	std::string same;
+	int differing = 0;
+	for (const char* member : kMembers)
+	{
+		std::vector<std::string> values;
+		for (PlayerClient* pSpawn : spawns)
+		{
+			char buffer[MAX_STRING] = { 0 };
+			strcpy_s(buffer, fmt::format("${{Spawn[id {}].{}}}", pSpawn->SpawnID, member).c_str());
+			ParseMacroData(buffer, MAX_STRING);
+			values.emplace_back(buffer);
+		}
+
+		const bool allSame = std::all_of(values.begin(), values.end(), [&](const std::string& v) { return v == values[0]; });
+		if (allSame && spawns.size() > 1)
+		{
+			if (values[0] != "NULL" && !values[0].empty())
+				same += fmt::format("{}{}={}", same.empty() ? "" : ", ", member, values[0]);
+			continue;
+		}
+
+		++differing;
+		std::string line;
+		for (size_t i = 0; i < spawns.size(); ++i)
+			line += fmt::format("{}\at{}\ax={}", i ? ", " : "", spawns[i]->SpawnID, values[i]);
+		WriteChatf(PLUGIN_MSG "  \ay%s\ax: %s", member, line.c_str());
+	}
+
+	if (spawns.size() > 1)
+	{
+		if (!same.empty())
+			WriteChatf(PLUGIN_MSG "  \a-wsame: %s\ax", same.c_str());
+		if (differing)
+			WriteChatf(PLUGIN_MSG "  Use a property that differs: \agrace=<id>\ax or \agwhere=<Member>=<value>\ax (also != and ~ for contains).");
+		else
+			WriteChatf(PLUGIN_MSG "  \arNo listed property differs.\ax Try again while they look different, or try another member: \ag${Spawn[id <id>].<Member>}\ax");
+	}
 }
 
 void HazardManager::MatchSpawn(PlayerClient* pSpawn)
@@ -843,6 +980,18 @@ void HazardManager::RefreshInstances()
 			it = m_instances.erase(it);
 			m_dirty = true;
 			m_overlayDirty = true;
+			continue;
+		}
+
+		// race= / where= tell look-alikes apart (a red and a green aura), and a spawn can change between them:
+		// those are checked whether or not the rule is sticky. The rescan hands it to the rule it matches now.
+		if (!FiltersMatch(*rule, pSpawn))
+		{
+			SPDLOG_DEBUG("Hazard: {} ({}) no longer matches rule {}'s race/where - dropping", inst.name, inst.spawnId, rule->id);
+			it = m_instances.erase(it);
+			m_dirty = true;
+			m_overlayDirty = true;
+			m_rescanRequested = true;
 			continue;
 		}
 
@@ -1409,6 +1558,16 @@ bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule
 			}
 			rule.race = GetIntFromString(value, -1);
 		}
+		else if (mq::ci_equals(key, "where"))
+		{
+			if (rule.groundItem)
+			{
+				error = "where= only applies to spawns, not type=ground";
+				return false;
+			}
+			if (!ParseWhere(value, rule, error))
+				return false;
+		}
 		else if (mq::ci_equals(key, "priority") || mq::ci_equals(key, "prio"))
 		{
 			if (!ParsePriority(value, rule.priority))
@@ -1485,7 +1644,8 @@ int HazardManager::FindSameRule(const HazardRule& rule) const
 			&& mq::ci_equals(existing.pattern, rule.pattern)
 			&& existing.groundItem == rule.groundItem
 			&& existing.spawnType == rule.spawnType
-			&& existing.race == rule.race)
+			&& existing.race == rule.race
+			&& mq::ci_equals(existing.where, rule.where))
 		{
 			return existing.id;
 		}
@@ -1664,6 +1824,8 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 		text += fmt::format(" type={}", SpawnTypeToString(rule.spawnType));
 	if (rule.race >= 0)
 		text += fmt::format(" race={}", rule.race);
+	if (!rule.where.empty())
+		text += rule.where.find(' ') != std::string::npos ? fmt::format(" where=\"{}\"", rule.where) : fmt::format(" where={}", rule.where);
 	if (rule.mode == HazardMode::Seek)
 		text += fmt::format(" radius={} soft={}", RadiusToString(rule.hard), RadiusToString(rule.soft));
 	else
@@ -2443,10 +2605,14 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 		rule.sticky ? 1 : 0,
 		enabled ? 1 : 0,
 		ReturnToString(rule.returnTo));
-	if (rule.priority != kHazardPriorityDefault || rule.race >= 0)
+	// fields after the last one that's set are left off
+	const int extras = !rule.where.empty() ? 3 : rule.race >= 0 ? 2 : rule.priority != kHazardPriorityDefault ? 1 : 0;
+	if (extras >= 1)
 		line += fmt::format("|{}", PriorityToString(rule.priority));
-	if (rule.race >= 0)
-		line += fmt::format("|{}", rule.race);
+	if (extras >= 2)
+		line += rule.race >= 0 ? fmt::format("|{}", rule.race) : std::string("|");
+	if (extras >= 3)
+		line += fmt::format("|{}", rule.where);
 	return line;
 }
 
@@ -2488,6 +2654,12 @@ bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) cons
 		SPDLOG_WARN("Hazard: ignoring the priority '{}' of rule \"{}\"", parts[11], rule.pattern);
 	if (parts.size() >= 13 && !parts[12].empty())
 		rule.race = GetIntFromString(parts[12], -1);
+	if (parts.size() >= 14 && !parts[13].empty())
+	{
+		std::string error;
+		if (!ParseWhere(parts[13], rule, error))
+			SPDLOG_WARN("Hazard: ignoring the where= of rule \"{}\": {}", rule.pattern, error);
+	}
 
 	out = rule;
 	return true;
@@ -2725,7 +2897,8 @@ void HazardManager::PrintStatus() const
 	WriteChatf(PLUGIN_MSG "  Autonomy \a%s%s\ax for %s, mover %s, pauses macro \a%s%s\ax, CWTN \a%s%s\ax",
 		m_autonomy ? "g" : "r", m_autonomy ? "on" : "off", GetShortZone(m_zoneId), m_mover->GetStateName(),
 		settings.hazard_pause_macro ? "g" : "r", settings.hazard_pause_macro ? "on" : "off",
-		settings.hazard_pause_cwtn ? "g" : "r", settings.hazard_pause_cwtn ? "on" : "off");
+		settings.hazard_pause_cwtn ? "g" : "r",
+		settings.hazard_pause_cwtn ? nav::CwtnActionToString(settings.hazard_cwtn_action).c_str() : "off");
 	if (inside)
 		WriteChatf(PLUGIN_MSG "  You are \arINSIDE\ax %s", insideName.c_str());
 	if (!m_activeRoom.empty())
@@ -3076,9 +3249,10 @@ bool HazardManager::HandleLureCommand(const char* sub, char* mutableLine)
 static void HazardHelp()
 {
 	WriteChatf(PLUGIN_MSG "\aoHazard Commands:\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [priority=<n>|inf] [race=<id>] [sticky=on|off]\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [priority=<n>|inf] [race=<id>] [where=<Member>=<value>] [sticky=on|off]\ax");
 	WriteChatf(PLUGIN_MSG "    avoid every spawn whose name contains <name>. hard = never enter, soft = keep this far if possible.");
-	WriteChatf(PLUGIN_MSG "    race=<id> only matches that race (same-named auras of different colors; list shows each spawn's race). Adding the same rule again replaces it; a spawn is tracked by its newest avoid rule and newest seek rule only.");
+	WriteChatf(PLUGIN_MSG "    race=<id> / where=<Member>=<value> (also != and ~ for contains, on any ${Spawn} member) tell apart same-named spawns, e.g. a red and a green aura; checked live. \ag/nav hazard inspect \"<name>\"\ax shows which properties differ.");
+	WriteChatf(PLUGIN_MSG "    Adding the same rule again replaces it; a spawn is tracked by its newest avoid rule and newest seek rule only.");
 	WriteChatf(PLUGIN_MSG "    inside=flee (default) lets paths leave the hazard when you're caught in it; inside=hold refuses to move.");
 	WriteChatf(PLUGIN_MSG "    return=here|group|raid|wp:<name>|spawn:<name>|\"<y> <x> [z]\" - with autonomy on, escape to this spot instead of the nearest safe one.");
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid remove <id|\"name\">\ax, \ag/nav avoid list\ax, \ag/nav avoid clear\ax, \ag/nav avoid enable|disable <id>\ax");
@@ -3087,7 +3261,8 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "\ag/nav avoid|seek priority <id|\"name\"> <n|inf|default>\ax - when rules conflict, the higher priority wins: autonomy stands in or crosses a hazard of lower priority to satisfy a higher one. Avoid rules default to inf (never), seek rules to 1.");
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
-	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off\ax - pause your CWTN class plugin during those moves (default on; only if ${CWTN.Paused} is FALSE)");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off|pause|manual|vorpal|<mode>\ax - during those moves, pause your CWTN class plugin or switch it to that mode (default: pause; only if ${CWTN.Paused} is FALSE). It's put back as it was once you're clear of hazards (HazardCWTNRestoreMs).");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard inspect \"<name>\"\ax - compare every spawn with that name, property by property, to find what tells them apart");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard, {me} = your name). Lines from players are ignored (HazardTriggerFromPlayers).");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" lure \"<mob>\" into \"<aura>\" [options]\ax - start a lure when the line shows up, e.g. \"#*#{me}#*#\". Action \aglure stop [after=<s>]\ax ends one.");
@@ -3376,6 +3551,13 @@ bool HazardManager::HandleCommand(const char* line)
 			return true;
 		}
 
+		// /nav hazard inspect "<name>": what tells same-named spawns apart
+		if (!_stricmp(sub, "inspect") || !_stricmp(sub, "compare"))
+		{
+			InspectSpawns(arg);
+			return true;
+		}
+
 		// autonomy: /nav hazard on|off
 		if (ParseBool(sub, value))
 		{
@@ -3410,11 +3592,32 @@ bool HazardManager::HandleCommand(const char* line)
 			return true;
 		}
 
-		if (!_stricmp(sub, "cwtn") && ParseBool(arg, value))
+		// /nav hazard cwtn on|off|pause|manual|vorpal|<mode>
+		if (!_stricmp(sub, "cwtn"))
 		{
-			settings.hazard_pause_cwtn = value;
+			int action = settings.hazard_cwtn_action;
+			if (ParseBool(arg, value))
+			{
+				settings.hazard_pause_cwtn = value;
+			}
+			else if (nav::ParseCwtnAction(arg, action))
+			{
+				settings.hazard_pause_cwtn = true;
+				settings.hazard_cwtn_action = action;
+			}
+			else
+			{
+				SPDLOG_ERROR("Usage: /nav hazard cwtn on|off|pause|manual|vorpal|<mode number>");
+				return true;
+			}
 			nav::SaveSettings(false);
-			SPDLOG_INFO("Hazard moves will {}pause the CWTN class plugin", value ? "" : "not ");
+			if (!settings.hazard_pause_cwtn)
+				SPDLOG_INFO("Hazard moves will leave the CWTN class plugin alone");
+			else if (settings.hazard_cwtn_action == nav::kCwtnActionPause)
+				SPDLOG_INFO("Hazard moves will pause the CWTN class plugin, and resume it once you're clear of hazards");
+			else
+				SPDLOG_INFO("Hazard moves will switch the CWTN class plugin to {} mode, and back once you're clear of hazards",
+					nav::CwtnActionToString(settings.hazard_cwtn_action));
 			return true;
 		}
 

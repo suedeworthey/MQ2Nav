@@ -153,6 +153,10 @@ void LoadSettings(bool showMessage/* = true*/)
 	settings.hazard_pause_cwtn = LoadBoolSetting("HazardPauseCWTN", defaults.hazard_pause_cwtn);
 	settings.hazard_cwtn_pause_command = LoadStringSetting("HazardCWTNPauseCommand", defaults.hazard_cwtn_pause_command);
 	settings.hazard_cwtn_resume_command = LoadStringSetting("HazardCWTNResumeCommand", defaults.hazard_cwtn_resume_command);
+	settings.hazard_cwtn_mode_command = LoadStringSetting("HazardCWTNModeCommand", defaults.hazard_cwtn_mode_command);
+	if (!ParseCwtnAction(LoadStringSetting("HazardCWTNAction", CwtnActionToString(defaults.hazard_cwtn_action)), settings.hazard_cwtn_action))
+		settings.hazard_cwtn_action = defaults.hazard_cwtn_action;
+	settings.hazard_cwtn_restore_ms = std::max(0, LoadNumberSetting("HazardCWTNRestoreMs", defaults.hazard_cwtn_restore_ms));
 	settings.hazard_move_start_commands = LoadStringSetting("HazardMoveStartCommands", defaults.hazard_move_start_commands);
 	settings.hazard_move_end_commands = LoadStringSetting("HazardMoveEndCommands", defaults.hazard_move_end_commands);
 
@@ -250,6 +254,9 @@ void SaveSettings(bool showMessage/* = true*/)
 	SaveBoolSetting("HazardPauseCWTN", g_settings.hazard_pause_cwtn);
 	SaveStringSetting("HazardCWTNPauseCommand", g_settings.hazard_cwtn_pause_command);
 	SaveStringSetting("HazardCWTNResumeCommand", g_settings.hazard_cwtn_resume_command);
+	SaveStringSetting("HazardCWTNModeCommand", g_settings.hazard_cwtn_mode_command);
+	SaveStringSetting("HazardCWTNAction", CwtnActionToString(g_settings.hazard_cwtn_action));
+	SaveNumberSetting("HazardCWTNRestoreMs", g_settings.hazard_cwtn_restore_ms);
 	SaveStringSetting("HazardMoveStartCommands", g_settings.hazard_move_start_commands);
 	SaveStringSetting("HazardMoveEndCommands", g_settings.hazard_move_end_commands);
 }
@@ -279,6 +286,37 @@ bool ParseIniCommand(const char* command)
 bool ReadIniSetting(const char* keyName, char* pBuffer, size_t length)
 {
 	return GetPrivateProfileString("Settings", keyName, "", pBuffer, length, INIFileName) != 0;
+}
+
+bool ParseCwtnAction(std::string_view text, int& action)
+{
+	if (mq::ci_equals(text, "pause"))
+		action = kCwtnActionPause;
+	else if (mq::ci_equals(text, "manual"))
+		action = kCwtnModeManual;
+	else if (mq::ci_equals(text, "vorpal"))
+		action = kCwtnModeVorpal;
+	else if (!text.empty() && IsNumber(std::string(text).c_str()))
+	{
+		int mode = GetIntFromString(text, -1);
+		if (mode < 0 || mode > kCwtnModeMax)
+			return false;
+		action = mode;
+	}
+	else
+		return false;
+	return true;
+}
+
+std::string CwtnActionToString(int action)
+{
+	switch (action)
+	{
+	case kCwtnActionPause: return "pause";
+	case kCwtnModeManual: return "manual";
+	case kCwtnModeVorpal: return "vorpal";
+	default: return std::to_string(action);
+	}
 }
 
 //----------------------------------------------------------------------------

@@ -262,9 +262,26 @@ private:
 
 	// what RunStartCommands paused, so RunEndCommands only resumes those
 	bool m_pausedMacro = false;
-	bool m_pausedCwtn = false;
+
+	// The CWTN class plugin, paused or switched to another mode (HazardCWTNAction) for hazard moves. It isn't
+	// put back when one move ends, but once no move is running or about to start and you've been out of
+	// hazards for HazardCWTNRestoreMs, so a string of moves doesn't toggle it back and forth.
+	struct CwtnOverride
+	{
+		bool active = false;
+		std::string classCode;
+		bool paused = false;          // we paused it
+		int previousMode = -1;        // we switched it from this mode (${CWTN.ModeID})
+		int setMode = -1;             // ...to this one
+	};
+	CwtnOverride m_cwtn;
+	clock::time_point m_cwtnClearSince;   // zero: not clear (moving, reacting, or in a hazard)
 	bool m_warnedCwtnUnknown = false;
-	std::string m_cwtnClass;
+
+	void OverrideCwtn();
+	// put the CWTN plugin back as it was, unless the player changed it meanwhile
+	void RestoreCwtn(const char* why);
+	void UpdateCwtnRestore(clock::time_point now);
 
 	std::vector<Candidate> m_lastCandidates;
 	uint32_t m_lastFailedSpawnId = 0;

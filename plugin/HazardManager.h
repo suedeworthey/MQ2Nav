@@ -79,6 +79,13 @@ struct HazardRule
 	std::string pattern;                 // case-insensitive substring of Name or DisplayedName
 	int spawnType = -1;                  // eSpawnType, -1 = any
 	int race = -1;                       // race=: only spawns of this race (same-named auras of different colors), -1 = any
+	// where=<Member><op><value>: only spawns whose ${Spawn[id N].<Member>} compares so: = equals, != differs,
+	// ~ contains (case-insensitive). Re-checked while tracked, so a spawn that changes (a green aura turning
+	// red) moves to the rule that matches it now. Empty = no condition.
+	std::string where;
+	std::string whereMember;
+	std::string whereOp;
+	std::string whereValue;
 	bool groundItem = false;             // match ground items (type=ground) instead of spawns
 
 	// Avoid: hard = never enter, soft = preferred standoff (cost penalty between hard and soft).
@@ -258,6 +265,13 @@ public:
 	bool SetRuleReturn(int id, const HazardReturn& ret);
 	bool SetRulePriority(int id, float priority);
 
+	// parse a where= value ("<Member>=<value>", "<Member>!=<value>", "<Member>~<value>") into the rule
+	static bool ParseWhere(std::string_view text, HazardRule& rule, std::string& error);
+
+	// /nav hazard inspect: compare the spawns matching a name, property by property, to find what tells
+	// look-alikes apart (for race= or where=)
+	void InspectSpawns(std::string_view pattern) const;
+
 	// parse a priority= value: a number >= 1, "inf"/"infinite"/"never", or "default"
 	static bool ParsePriority(std::string_view text, float& out);
 	static std::string PriorityToString(float priority);
@@ -387,6 +401,8 @@ private:
 
 	const HazardRule* FindRule(int id) const;
 	bool RuleMatches(const HazardRule& rule, eqlib::PlayerClient* pSpawn) const;
+	// the rule's race= and where= conditions (checked again while a spawn is tracked)
+	bool FiltersMatch(const HazardRule& rule, eqlib::PlayerClient* pSpawn) const;
 	bool GroundRuleMatches(const HazardRule& rule, eqlib::EQGroundItem* pItem) const;
 	void MatchSpawn(eqlib::PlayerClient* pSpawn);
 	void MatchGroundItem(eqlib::EQGroundItem* pItem);

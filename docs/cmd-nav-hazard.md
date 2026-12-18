@@ -11,7 +11,8 @@ tags:
 ```eqcommand
 /nav hazard [on|off|status|rescan]
 /nav hazard pathing on|off
-/nav hazard cwtn on|off
+/nav hazard cwtn on|off|pause|manual|vorpal|<mode>
+/nav hazard inspect "<name>"
 /nav hazard show on|off
 /nav hazard map on|off
 ```
@@ -31,7 +32,8 @@ Hazard autonomy, status and display. See [Hazard avoidance](hazards.md).
 | `status` | (default) Whether pathing uses hazards, rule and tracked-spawn counts, the current snapshot, the autonomy state, whether autonomous moves pause the macro and the CWTN plugin, and whether you're inside a hazard. |
 | `rescan` | Look for matching spawns now instead of waiting for the next rescan. |
 | `pathing on|off` | Apply hazards to path calculations at all (saved setting `HazardsEnabled`). Off only changes routes: hazards are still tracked and drawn, and autonomy still gets you out of them (by paths that ignore other hazards). |
-| `cwtn on|off` | Pause your CWTN class plugin (MQ2War, MQ2Cleric, ...) during autonomous moves (saved setting `HazardPauseCWTN`, default on). It's only paused when `${CWTN.Paused}` is FALSE and is resumed afterwards, so a plugin you paused yourself stays paused. Turn it off to keep the plugin running during the move. |
+| `cwtn on|off|pause|manual|vorpal|<mode>` | Hold off your CWTN class plugin (MQ2War, MQ2Cleric, ...) during autonomous moves: `pause` it (default), or switch it to `manual` (mode 0), `vorpal` (mode 3) or another mode number (saved settings `HazardPauseCWTN`, `HazardCWTNAction`). Only when `${CWTN.Paused}` is FALSE, so a plugin you paused yourself stays paused. It's put back as it was once you've been clear of hazards for `HazardCWTNRestoreMs` (1000 ms), unless you changed it yourself meanwhile. `off` leaves the plugin alone. |
+| `inspect "<name>"` | Compare every spawn with that name on about 45 `${Spawn}` properties and show the ones that differ, to find a `race=` or `where=` that tells look-alikes apart (a red and a green aura). |
 | `show on|off` | Red/yellow rings around hazards in the world. |
 | `map on|off` | The same rings on the map. |
 
