@@ -272,6 +272,13 @@ public:
 	// look-alikes apart (for race= or where=)
 	void InspectSpawns(std::string_view pattern) const;
 
+	// /nav hazard measure: while on, log your distance to the nearest spawn matching a name whenever a
+	// buff or debuff lands on you or fades, and on chat lines with a given text, to find an aura's radius
+	void StartMeasure(std::string_view pattern, std::string_view chatText);
+	void StopMeasure();
+	void MeasureStatus() const;
+	bool IsMeasuring() const { return m_measure.active; }
+
 	// parse a priority= value: a number >= 1, "inf"/"infinite"/"never", or "default"
 	static bool ParsePriority(std::string_view text, float& out);
 	static std::string PriorityToString(float priority);
@@ -463,6 +470,39 @@ private:
 	bool m_dirty = true;             // snapshot needs a rebuild
 	bool m_overlayDirty = true;      // in-world overlay needs a redraw
 	bool m_rescanRequested = true;
+
+	// /nav hazard measure
+	struct MeasureSpellStats
+	{
+		std::string name;
+		int landed = 0;
+		int faded = 0;
+		float nearestLanded = std::numeric_limits<float>::max(); // closest you were when it landed
+		float farthestLanded = -1.f;       // farthest you were when it landed
+		float farthestLandedRecent = -1.f; // farthest you were in the second before it landed
+		float nearestFaded = std::numeric_limits<float>::max();     // closest you were when it faded
+	};
+	struct MeasureState
+	{
+		bool active = false;
+		std::string pattern;
+		std::string chatText;
+		std::unordered_set<int> buffs;                      // spell ids on you at the last check
+		std::unordered_map<int, MeasureSpellStats> stats;   // by spell id
+		std::vector<std::pair<clock::time_point, float>> history; // distance over the last second or so
+		uint32_t spawnId = 0;
+		std::string spawnName;
+		float distance = -1.f;
+		int chatLines = 0;
+		float chatNearest = std::numeric_limits<float>::max();
+		float chatFarthest = -1.f;
+		clock::time_point started;
+	};
+	MeasureState m_measure;
+	void UpdateMeasure();
+	void MeasureChat(std::string_view line);
+	float MeasureRecentMax() const;
+	static std::unordered_set<int> CurrentBuffIds();
 
 	std::shared_ptr<const HazardSnapshot> m_snapshot;
 	uint64_t m_version = 1;

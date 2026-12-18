@@ -52,6 +52,18 @@ Defaults are hard 15 and soft 25. If you only give `hard`, soft is hard plus the
 
 `hard=rampage` (or `soft=rampage`) uses your melee range to that spawn plus a margin (5 by default), recalculated as you or it change. Useful for bosses with rampage or flurry ranges.
 
+#### Finding an aura's real radius
+
+The aura spawn doesn't say how big it is: the server decides who gets hit, and the glow you see is drawn separately. So measure it:
+
+```eqcommand
+/nav hazard measure "Swirling Aura"
+```
+
+Then walk slowly into the aura and out again, a few times. Every buff or debuff that lands on you or fades is logged with your distance to the nearest spawn with that name, and so is every chat line that contains the name (`chat=<text>` to look for other text, e.g. `"chat=burns you"`). `/nav hazard measure` shows the results so far, and `/nav hazard measure off` ends with a summary per spell. The radius is about the farthest distance its debuff landed at. The client hears of a hit a moment after it happens, so the summary also gives the farthest you were in the second before, and the radius lies between the two numbers. The slower you walk in, the closer they are. Distances are measured the same way as `hard=` (flat, from the spawn's center), so set `hard=` a little above what you measured. Buffs from other sources are logged too: look for the one that comes and goes with the aura.
+
+If the aura casts a known spell, `${Spell[<name>].AERange}` may give the radius directly (the `Casting` line of `/nav hazard inspect` can show which spell).
+
 ### Arcs
 
 `arc=` limits a hazard to a slice of the circle, relative to the direction the spawn is facing. It turns with the spawn.
@@ -296,7 +308,7 @@ Triggers are saved per zone with the rules (see [Saved rules](#saved-rules)). Ma
 
 **Tools tab → Hazards** in the MQ2Nav window (`/nav ui`):
 
-* Apply hazards to pathing, overlay and map toggles.
+* Apply hazards to pathing, overlay and map toggles, and the ring thickness.
 * Snapshot stats (hazards, navmesh polygons affected, rebuild time) and whether you're inside a hazard right now.
 * Autonomy on/off, mover state, tuning, the pause commands, and the escape points considered last time with their scores.
 * **Avoid current target**: adds a rule for your target's name with default radii.
@@ -359,6 +371,7 @@ Set in the panel or with `/nav ini <Key> <value>`; stored in `MQ2Nav.ini` under 
     | Key | Default | Meaning |
     |---|---|---|
     | `HazardShowOverlay` | 1 | Rings in the world |
+    | `HazardOverlayThickness` | 1.5 | Width in feet of the shaded band inside each ring (0 to 10; 0 draws thin lines only). `/nav hazard thickness <ft>` |
     | `HazardShowMap` | 1 | Rings on the map |
     | `HazardMapLayer` | 3 | MQ2Map layer for the rings |
 

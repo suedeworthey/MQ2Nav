@@ -130,6 +130,7 @@ void LoadSettings(bool showMessage/* = true*/)
 	settings.hazard_heading_epsilon_deg = LoadNumberSetting("HazardHeadingEpsilonDeg", defaults.hazard_heading_epsilon_deg);
 	settings.hazard_postcheck_iterations = std::clamp(LoadNumberSetting("HazardPostCheckIterations", defaults.hazard_postcheck_iterations), 0, 16);
 	settings.hazard_show_overlay = LoadBoolSetting("HazardShowOverlay", defaults.hazard_show_overlay);
+	settings.hazard_overlay_thickness = std::clamp(LoadNumberSetting("HazardOverlayThickness", defaults.hazard_overlay_thickness), 0.f, 10.f);
 	settings.hazard_show_map = LoadBoolSetting("HazardShowMap", defaults.hazard_show_map);
 	settings.hazard_map_layer = LoadNumberSetting("HazardMapLayer", defaults.hazard_map_layer);
 
@@ -235,6 +236,7 @@ void SaveSettings(bool showMessage/* = true*/)
 	SaveNumberSetting("HazardHeadingEpsilonDeg", g_settings.hazard_heading_epsilon_deg);
 	SaveNumberSetting("HazardPostCheckIterations", g_settings.hazard_postcheck_iterations);
 	SaveBoolSetting("HazardShowOverlay", g_settings.hazard_show_overlay);
+	SaveNumberSetting("HazardOverlayThickness", g_settings.hazard_overlay_thickness);
 	SaveBoolSetting("HazardShowMap", g_settings.hazard_show_map);
 	SaveNumberSetting("HazardMapLayer", g_settings.hazard_map_layer);
 

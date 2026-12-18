@@ -442,6 +442,9 @@ void HazardManager::OnPulse()
 	// the mover reads the snapshot published on the previous refresh
 	m_mover->OnPulse();
 
+	if (m_measure.active)
+		UpdateMeasure();
+
 	if (m_rules.empty() && m_instances.empty())
 	{
 		if (m_snapshot)
@@ -712,6 +715,249 @@ void HazardManager::InspectSpawns(std::string_view pattern) const
 		else
 			WriteChatf(PLUGIN_MSG "  \arNo listed property differs.\ax Try again while they look different, or try another member: \ag${Spawn[id <id>].<Member>}\ax");
 	}
+}
+
+//----------------------------------------------------------------------------
+// /nav hazard measure: find an aura's real radius by walking in and out of it
+
+namespace {
+
+std::string SpellName(int spellId)
+{
+	if (EQ_Spell* pSpell = GetSpellByID(spellId))
+		return pSpell->Name;
+	return fmt::format("spell {}", spellId);
+}
+
+std::string FormatDistance(float dist)
+{
+	return dist < 0.f ? std::string("(no spawn)") : fmt::format("{:.1f}", dist);
+}
+
+} // namespace
+
+std::unordered_set<int> HazardManager::CurrentBuffIds()
+{
+	std::unordered_set<int> ids;
+	if (PcProfile* pProfile = GetPcProfile())
+	{
+		// long buffs, then short buffs (songs)
+		const int count = pProfile->GetMaxEffects();
+		for (int i = 0; i < count; ++i)
+		{
+			const int spellId = pProfile->GetEffect(i).SpellID;
+			if (spellId > 0)
+				ids.insert(spellId);
+		}
+	}
+	return ids;
+}
+
+float HazardManager::MeasureRecentMax() const
+{
+	// the server applies a pulse a moment before the client hears of it: if you were walking in, you were
+	// farther out when it actually hit, so the largest distance of the last second brackets the radius
+	const clock::time_point cutoff = clock::now() - std::chrono::seconds(1);
+	float recent = -1.f;
+	for (const auto& [at, dist] : m_measure.history)
+	{
+		if (at >= cutoff)
+			recent = std::max(recent, dist);
+	}
+	return recent;
+}
+
+void HazardManager::StartMeasure(std::string_view pattern, std::string_view chatText)
+{
+	if (pattern.empty())
+	{
+		SPDLOG_ERROR("Usage: /nav hazard measure \"<name>\" [chat=<text>]  |  /nav hazard measure off");
+		return;
+	}
+
+	m_measure = MeasureState{};
+	m_measure.active = true;
+	m_measure.pattern = std::string(pattern);
+	m_measure.chatText = chatText.empty() ? m_measure.pattern : std::string(chatText);
+	m_measure.buffs = CurrentBuffIds(); // only what changes from now on is reported
+	m_measure.started = clock::now();
+
+	WriteChatf(PLUGIN_MSG "Measuring distance to \ay%s\ax. Walk slowly into and out of it: every buff or debuff that lands or fades, "
+		"and every chat line with \ay%s\ax, is logged with your distance. \ag/nav hazard measure\ax shows the results so far, "
+		"\ag/nav hazard measure off\ax ends with a summary.", m_measure.pattern.c_str(), m_measure.chatText.c_str());
+	UpdateMeasure();
+}
+
+void HazardManager::StopMeasure()
+{
+	if (!m_measure.active)
+	{
+		WriteChatf(PLUGIN_MSG "Not measuring. Start with \ag/nav hazard measure \"<name>\"\ax.");
+		return;
+	}
+	MeasureStatus();
+	m_measure = MeasureState{};
+	WriteChatf(PLUGIN_MSG "Stopped measuring.");
+}
+
+void HazardManager::MeasureStatus() const
+{
+	if (!m_measure.active)
+	{
+		WriteChatf(PLUGIN_MSG "Not measuring. Start with \ag/nav hazard measure \"<name>\"\ax.");
+		return;
+	}
+
+	const auto secs = std::chrono::duration_cast<std::chrono::seconds>(clock::now() - m_measure.started).count();
+	if (m_measure.spawnId)
+		WriteChatf(PLUGIN_MSG "Measuring \ay%s\ax for %llds: nearest is \at%s\ax (id %u), \ag%.1f\ax away.", m_measure.pattern.c_str(),
+			static_cast<long long>(secs), m_measure.spawnName.c_str(), m_measure.spawnId, m_measure.distance);
+	else
+		WriteChatf(PLUGIN_MSG "Measuring \ay%s\ax for %llds: no spawn with that name right now.", m_measure.pattern.c_str(),
+			static_cast<long long>(secs));
+
+	std::vector<const MeasureSpellStats*> landed;
+	for (const auto& [id, stats] : m_measure.stats)
+	{
+		if (stats.landed > 0 && stats.farthestLanded >= 0.f)
+			landed.push_back(&stats);
+	}
+	std::sort(landed.begin(), landed.end(), [](const MeasureSpellStats* a, const MeasureSpellStats* b) {
+		return a->farthestLanded > b->farthestLanded;
+	});
+
+	if (landed.empty() && m_measure.chatLines == 0)
+	{
+		WriteChatf(PLUGIN_MSG "  Nothing has landed on you near it yet.");
+		return;
+	}
+
+	for (const MeasureSpellStats* stats : landed)
+	{
+		std::string faded = stats->faded > 0 && stats->nearestFaded < std::numeric_limits<float>::max()
+			? fmt::format(", faded {}x (closest {:.1f})", stats->faded, stats->nearestFaded)
+			: std::string();
+		WriteChatf(PLUGIN_MSG "  \ag%s\ax: landed %dx at %.1f to \ay%.1f\ax (\ay%.1f\ax in the second before)%s",
+			stats->name.c_str(), stats->landed, stats->nearestLanded, stats->farthestLanded,
+			std::max(stats->farthestLanded, stats->farthestLandedRecent), faded.c_str());
+	}
+	if (m_measure.chatLines > 0)
+	{
+		WriteChatf(PLUGIN_MSG "  chat with \ay%s\ax: %dx at %.1f to \ay%.1f\ax", m_measure.chatText.c_str(), m_measure.chatLines,
+			m_measure.chatNearest, m_measure.chatFarthest);
+	}
+	if (!landed.empty())
+	{
+		WriteChatf(PLUGIN_MSG "  The aura's radius is about the farthest distance its debuff landed at (the two yellow numbers bracket it; "
+			"walk in slower to narrow them). Use a little more for \aghard=\ax. Buffs from other sources show up here too.");
+	}
+}
+
+void HazardManager::UpdateMeasure()
+{
+	if (!nav::ValidIngame(false) || gZoning)
+		return;
+
+	const clock::time_point now = clock::now();
+	const glm::vec3 me = GetMyPosition();
+
+	// nearest spawn with that name; distance is 2D from its center, the same way hard= and radius= are measured
+	PlayerClient* nearest = nullptr;
+	float best = std::numeric_limits<float>::max();
+	for (PlayerClient* pSpawn = pSpawnManager ? pSpawnManager->FirstSpawn : nullptr; pSpawn; pSpawn = pSpawn->GetNext())
+	{
+		if (pSpawn == pLocalPlayer || pSpawn == pControlledPlayer)
+			continue;
+		if (mq::ci_find_substr(pSpawn->Name, m_measure.pattern) == -1
+			&& mq::ci_find_substr(pSpawn->DisplayedName, m_measure.pattern) == -1)
+			continue;
+		const float dist = glm::distance(glm::vec2(me.x, me.y), glm::vec2(pSpawn->X, pSpawn->Y));
+		if (dist < best)
+		{
+			best = dist;
+			nearest = pSpawn;
+		}
+	}
+
+	if (nearest && nearest->SpawnID != m_measure.spawnId)
+	{
+		m_measure.spawnId = nearest->SpawnID;
+		m_measure.spawnName = nearest->DisplayedName;
+		m_measure.history.clear();
+		WriteChatf(PLUGIN_MSG "measure: nearest \ay%s\ax is now \at%s\ax (id %u), \ag%.1f\ax away", m_measure.pattern.c_str(),
+			nearest->DisplayedName, nearest->SpawnID, best);
+	}
+	else if (!nearest && m_measure.spawnId)
+	{
+		m_measure.spawnId = 0;
+		m_measure.spawnName.clear();
+		m_measure.history.clear();
+		WriteChatf(PLUGIN_MSG "measure: no \ay%s\ax around any more", m_measure.pattern.c_str());
+	}
+	m_measure.distance = nearest ? best : -1.f;
+
+	if (nearest)
+		m_measure.history.emplace_back(now, best);
+	const clock::time_point keep = now - std::chrono::milliseconds(1500);
+	m_measure.history.erase(std::remove_if(m_measure.history.begin(), m_measure.history.end(),
+		[&](const auto& sample) { return sample.first < keep; }), m_measure.history.end());
+
+	std::unordered_set<int> current = CurrentBuffIds();
+	const float dist = m_measure.distance;
+	for (int spellId : current)
+	{
+		if (m_measure.buffs.count(spellId))
+			continue;
+
+		MeasureSpellStats& stats = m_measure.stats[spellId];
+		if (stats.name.empty())
+			stats.name = SpellName(spellId);
+		const float recent = MeasureRecentMax();
+		++stats.landed;
+		if (dist >= 0.f)
+		{
+			stats.nearestLanded = std::min(stats.nearestLanded, dist);
+			stats.farthestLanded = std::max(stats.farthestLanded, dist);
+			stats.farthestLandedRecent = std::max(stats.farthestLandedRecent, recent);
+			WriteChatf(PLUGIN_MSG "measure: \ag+ %s\ax landed at \ay%.1f\ax (up to %.1f in the second before)",
+				stats.name.c_str(), dist, std::max(dist, recent));
+		}
+		else
+		{
+			WriteChatf(PLUGIN_MSG "measure: \ag+ %s\ax landed, no \ay%s\ax around", stats.name.c_str(), m_measure.pattern.c_str());
+		}
+	}
+	for (int spellId : m_measure.buffs)
+	{
+		if (current.count(spellId))
+			continue;
+
+		MeasureSpellStats& stats = m_measure.stats[spellId];
+		if (stats.name.empty())
+			stats.name = SpellName(spellId);
+		++stats.faded;
+		if (dist >= 0.f)
+			stats.nearestFaded = std::min(stats.nearestFaded, dist);
+		WriteChatf(PLUGIN_MSG "measure: \ar- %s\ax faded at %s", stats.name.c_str(), FormatDistance(dist).c_str());
+	}
+	m_measure.buffs = std::move(current);
+}
+
+void HazardManager::MeasureChat(std::string_view line)
+{
+	if (m_measure.chatText.empty() || mq::ci_find_substr(line, m_measure.chatText) == -1)
+		return;
+
+	const float dist = m_measure.distance;
+	++m_measure.chatLines;
+	if (dist >= 0.f)
+	{
+		m_measure.chatNearest = std::min(m_measure.chatNearest, dist);
+		m_measure.chatFarthest = std::max(m_measure.chatFarthest, dist);
+	}
+	std::string_view shown = line.substr(0, 160);
+	WriteChatf(PLUGIN_MSG "measure: chat at \ay%s\ax: \a-w%.*s\ax", FormatDistance(dist).c_str(),
+		static_cast<int>(shown.size()), shown.data());
 }
 
 void HazardManager::MatchSpawn(PlayerClient* pSpawn)
@@ -1208,47 +1454,112 @@ void HazardManager::UpdateVisuals()
 		{
 			DebugDrawDX dd(m_overlay.get());
 			std::vector<glm::vec2> outline;
+			const float thickness = settings.hazard_overlay_thickness;
 
-			dd.begin(DU_DRAW_LINES, 2.0f);
-			DrawRoom(dd);
-			for (const Instance& inst : m_instances)
+			// one pass for the shaded bands (quads), one for the edge lines on top. D3D draws lines a single
+			// pixel wide whatever width is asked for, so the band is what makes a ring stand out.
+			for (int pass = 0; pass < 2; ++pass)
 			{
-				const HazardRule* rule = FindRule(inst.ruleId);
-				if (!rule)
+				const bool bands = pass == 0;
+				if (bands && thickness <= 0.f)
 					continue;
 
-				hazard::Shape shape;
-				shape.center = { inst.eqPos.x, inst.eqPos.y };
-				shape.facing = hazard::HeadingToRadians(inst.heading);
-				shape.arcCenter = hazard::DegToRad(rule->arcCenterDeg);
-				shape.arcHalfWidth = rule->IsFullCircle() ? hazard::kPi : hazard::DegToRad(rule->arcWidthDeg * 0.5f);
-				float y = inst.floorHeight + heightOffset;
-
-				auto drawOutline = [&](float r, unsigned int color)
+				dd.begin(bands ? DU_DRAW_QUADS : DU_DRAW_LINES, 2.0f);
+				if (!bands)
+					DrawRoom(dd);
+				for (const Instance& inst : m_instances)
 				{
-					hazard::OutlinePoints(shape, r, 48, outline);
-					for (size_t i = 1; i < outline.size(); ++i)
+					const HazardRule* rule = FindRule(inst.ruleId);
+					if (!rule)
+						continue;
+
+					hazard::Shape shape;
+					shape.center = { inst.eqPos.x, inst.eqPos.y };
+					shape.facing = hazard::HeadingToRadians(inst.heading);
+					shape.arcCenter = hazard::DegToRad(rule->arcCenterDeg);
+					shape.arcHalfWidth = rule->IsFullCircle() ? hazard::kPi : hazard::DegToRad(rule->arcWidthDeg * 0.5f);
+					const float y = inst.floorHeight + heightOffset;
+
+					auto drawOutline = [&](float r, unsigned int color)
 					{
-						dd.vertex(outline[i - 1].x, y, outline[i - 1].y, color);
-						dd.vertex(outline[i].x, y, outline[i].y, color);
-					}
-				};
+						hazard::OutlinePoints(shape, r, 48, outline);
+						for (size_t i = 1; i < outline.size(); ++i)
+						{
+							dd.vertex(outline[i - 1].x, y, outline[i - 1].y, color);
+							dd.vertex(outline[i].x, y, outline[i].y, color);
+						}
+					};
 
-				if (rule->mode == HazardMode::Seek)
-				{
-					// green: stay within; pale green: not closer than
-					drawOutline(inst.hardRadius, DXColor(40, 220, 60, 255));
-					if (inst.softRadius > 0.1f)
-						drawOutline(inst.softRadius, DXColor(160, 255, 160, 160));
+					// both windings, so neither DX9 nor DX11 culls it whichever side you look from
+					auto quad = [&](glm::vec2 a, glm::vec2 b, glm::vec2 c, glm::vec2 d, unsigned int color)
+					{
+						const float by = y - 0.05f; // just under the line, so the line stays crisp
+						dd.vertex(a.x, by, a.y, color); dd.vertex(b.x, by, b.y, color);
+						dd.vertex(c.x, by, c.y, color); dd.vertex(d.x, by, d.y, color);
+						dd.vertex(d.x, by, d.y, color); dd.vertex(c.x, by, c.y, color);
+						dd.vertex(b.x, by, b.y, color); dd.vertex(a.x, by, a.y, color);
+					};
+
+					// a band 'thickness' wide just inside the outline at radius r
+					auto drawBand = [&](float r, unsigned int color)
+					{
+						if (r <= 0.1f)
+							return;
+						const float width = std::min(thickness, r);
+						const float inner = (r - width) / r;
+						hazard::OutlinePoints(shape, r, 48, outline);
+
+						const bool full = shape.IsFullCircle();
+						const size_t first = full ? 0 : 1;                  // arcs start and end at the center
+						const size_t last = full ? outline.size() - 1 : outline.size() - 2;
+						for (size_t i = first; i < last; ++i)
+						{
+							glm::vec2 a = outline[i], b = outline[i + 1];
+							quad(a, b, shape.center + (b - shape.center) * inner, shape.center + (a - shape.center) * inner, color);
+						}
+						if (!full && last > first)
+						{
+							// the two straight sides of a wedge, shaded on the inside
+							const glm::vec2 mid = outline[(first + last) / 2];
+							for (glm::vec2 edge : { outline[first], outline[last] })
+							{
+								glm::vec2 dir = edge - shape.center;
+								const float len = glm::length(dir);
+								if (len < 0.01f)
+									continue;
+								dir /= len;
+								glm::vec2 perp{ -dir.y, dir.x };
+								if (glm::dot(perp, mid - shape.center) < 0.f)
+									perp = -perp;
+								quad(shape.center, edge, edge + perp * width, shape.center + perp * width, color);
+							}
+						}
+					};
+
+					auto draw = [&](float r, int red, int green, int blue, int lineAlpha, int bandAlpha)
+					{
+						if (bands)
+							drawBand(r, DXColor(red, green, blue, bandAlpha));
+						else
+							drawOutline(r, DXColor(red, green, blue, lineAlpha));
+					};
+
+					if (rule->mode == HazardMode::Seek)
+					{
+						// green: stay within; pale green: not closer than
+						draw(inst.hardRadius, 40, 220, 60, 255, 130);
+						if (inst.softRadius > 0.1f)
+							draw(inst.softRadius, 160, 255, 160, 160, 60);
+					}
+					else
+					{
+						draw(inst.hardRadius, 255, 40, 40, 255, 130);
+						if (inst.softRadius > inst.hardRadius + 0.1f)
+							draw(inst.softRadius, 255, 220, 0, 200, 60);
+					}
 				}
-				else
-				{
-					drawOutline(inst.hardRadius, DXColor(255, 40, 40, 255));
-					if (inst.softRadius > inst.hardRadius + 0.1f)
-						drawOutline(inst.softRadius, DXColor(255, 220, 0, 200));
-				}
+				dd.end();
 			}
-			dd.end();
 		}
 	}
 
@@ -2344,6 +2655,9 @@ std::string HazardManager::DescribeTrigger(const HazardTrigger& trigger) const
 
 int HazardManager::OnIncomingChat(std::string_view line, bool isTest)
 {
+	if (m_measure.active && !isTest && !line.empty())
+		MeasureChat(line);
+
 	if (m_triggers.empty() || line.empty())
 		return 0;
 
@@ -3263,7 +3577,8 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off|pause|manual|vorpal|<mode>\ax - during those moves, pause your CWTN class plugin or switch it to that mode (default: pause; only if ${CWTN.Paused} is FALSE). It's put back as it was once you're clear of hazards (HazardCWTNRestoreMs).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard inspect \"<name>\"\ax - compare every spawn with that name, property by property, to find what tells them apart");
-	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard map on|off\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard measure \"<name>\" [chat=<text>]\ax - log your distance to it whenever a buff or debuff lands or fades (or chat mentions it), to find its radius; \agoff\ax for a summary");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard thickness <ft>\ax, \ag/nav hazard map on|off\ax");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" seek|avoid|enable|disable <rule id|\"name\"> [only=avoid|seek] [for=<seconds>]\ax - change a rule when a line with this text shows up in chat (#*# = wildcard, {me} = your name). Lines from players are ignored (HazardTriggerFromPlayers).");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger add \"<chat text>\" lure \"<mob>\" into \"<aura>\" [options]\ax - start a lure when the line shows up, e.g. \"#*#{me}#*#\". Action \aglure stop [after=<s>]\ax ends one.");
 	WriteChatf(PLUGIN_MSG "\ag/nav trigger list\ax, \ag/nav trigger remove <id>\ax, \ag/nav trigger clear\ax, \ag/nav trigger test \"<line>\"\ax");
@@ -3558,6 +3873,30 @@ bool HazardManager::HandleCommand(const char* line)
 			return true;
 		}
 
+		// /nav hazard measure "<name>" [chat=<text>] | off: find an aura's radius by walking in and out of it
+		if (!_stricmp(sub, "measure"))
+		{
+			if (!arg[0])
+				MeasureStatus();
+			else if (!_stricmp(arg, "off") || !_stricmp(arg, "stop"))
+				StopMeasure();
+			else
+			{
+				char option[MAX_STRING] = { 0 };
+				GetArg(option, mutableLine, 4);
+				std::string_view chatText;
+				if (!_strnicmp(option, "chat=", 5))
+					chatText = option + 5;
+				else if (option[0])
+				{
+					SPDLOG_ERROR("Unknown option '{}'. Usage: /nav hazard measure \"<name>\" [chat=<text>]", option);
+					return true;
+				}
+				StartMeasure(arg, chatText);
+			}
+			return true;
+		}
+
 		// autonomy: /nav hazard on|off
 		if (ParseBool(sub, value))
 		{
@@ -3579,6 +3918,25 @@ bool HazardManager::HandleCommand(const char* line)
 			m_overlayDirty = true;
 			nav::SaveSettings(false);
 			UpdateVisuals();
+			return true;
+		}
+
+		// /nav hazard thickness <ft>: width of the shaded band inside each ring (0: thin lines only)
+		if (!_stricmp(sub, "thickness"))
+		{
+			char* end = nullptr;
+			const float feet = arg[0] ? std::strtof(arg, &end) : -1.f;
+			if (!arg[0] || end == arg || *end || feet < 0.f || feet > 10.f)
+			{
+				WriteChatf(PLUGIN_MSG "Ring thickness is \ag%.1f\ax ft. Usage: \ag/nav hazard thickness <0-10>\ax (0: thin lines only)",
+					settings.hazard_overlay_thickness);
+				return true;
+			}
+			settings.hazard_overlay_thickness = feet;
+			m_overlayDirty = true;
+			nav::SaveSettings(false);
+			UpdateVisuals();
+			SPDLOG_INFO("Hazard ring thickness {:.1f} ft", feet);
 			return true;
 		}
 
@@ -3654,6 +4012,16 @@ void HazardManager::DebugUI()
 		m_mapVersion = 0;
 		m_roomMapDirty = true;
 		changed = true;
+	}
+	if (settings.hazard_show_overlay)
+	{
+		if (ImGui::SliderFloat("Ring thickness (ft)", &settings.hazard_overlay_thickness, 0.f, 10.f, "%.1f"))
+		{
+			m_overlayDirty = true;
+			changed = true;
+		}
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Shaded band drawn inside each ring in the world. 0 draws thin lines only.");
 	}
 
 	ImGui::LabelText("Snapshot", "v%llu, %d hazards, %d polys, %.2f ms", m_version,

@@ -113,6 +113,8 @@ struct SettingsData
 
 	// visuals
 	bool hazard_show_overlay = true;
+	// width in feet of the shaded band drawn inside each ring (0: thin lines only)
+	float hazard_overlay_thickness = 1.5f;
 	bool hazard_show_map = true;
 	int hazard_map_layer = 3;
 
