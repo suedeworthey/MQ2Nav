@@ -580,12 +580,31 @@ void HazardMover::OnPulse()
 
 			if (!targetStillGood)
 			{
+				// is the zone we were heading for still there? (the aura despawned, its rule was disabled or
+				// switched by a trigger, or a where= filter stopped matching)
+				const bool zoneGone = std::none_of(snapshot->hazards.begin(), snapshot->hazards.end(),
+					[&](const HazardEntry& h) { return h.mode == HazardMode::Seek && h.ruleId == m_moveRuleId; });
+
 				int seekIndex = FindSeekTarget(*snapshot, meshPos);
 				if (seekIndex >= 0)
 				{
-					SPDLOG_DEBUG("Hazard autonomy: seek spot moved, replanning");
+					if (zoneGone)
+						SPDLOG_INFO("Hazard: '{}' is gone, moving into '{}' instead", m_moveHazardName, snapshot->hazards[seekIndex].name);
+					else
+						SPDLOG_DEBUG("Hazard autonomy: seek spot moved, replanning");
 					if (!PlanSeek(*snapshot, seekIndex))
 						m_nextReplan = now + 1s;
+				}
+				else
+				{
+					// Nothing left to seek: the zone is gone, or we're already standing in it (the spot we were
+					// heading for no longer is). Stop here rather than walk on to a spot that means nothing now;
+					// ending it as reached resumes the command the move interrupted.
+					if (zoneGone)
+						SPDLOG_INFO("Hazard: '{}' is gone, stopping", m_moveHazardName);
+					else
+						SPDLOG_DEBUG("Hazard autonomy: already in '{}', stopping", m_moveHazardName);
+					AbortMove(NavEndReason::Reached);
 				}
 			}
 			return;

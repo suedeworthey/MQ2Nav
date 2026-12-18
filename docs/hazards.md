@@ -104,7 +104,7 @@ Some mechanics are the opposite: stand *in* something (a safe circle, behind the
 * `arc` turns with the spawn, so "behind" stays behind as he turns.
 * Being inside any one matching spawn's zone satisfies the rule.
 
-Seek zones are shown in green (pale green for the inner `soft` limit). They don't change paths at all; they only matter with **autonomy** on. When you've been outside a seek zone for the usual reaction time, nav moves you to a varied spot inside it. The reaction time counts from the moment you left (a knockback, the zone moving away), and you're never moved sooner than half a second (`HazardSeekGraceMs`) after leaving, so brushing the edge doesn't make you twitch. If the zone moves or turns on the way, it picks a new spot.
+Seek zones are shown in green (pale green for the inner `soft` limit). They don't change paths at all; they only matter with **autonomy** on. When you've been outside a seek zone for the usual reaction time, nav moves you to a varied spot inside it. The reaction time counts from the moment you left (a knockback, the zone moving away), and you're never moved sooner than half a second (`HazardSeekGraceMs`) after leaving, so brushing the edge doesn't make you twitch. If the zone moves or turns on the way, it picks a new spot. If it disappears on the way (the aura despawns, a trigger turns the rule off), nav stops where it is, or heads for another seek zone that still needs you, and resumes any `/nav` command the move interrupted.
 
 * Seeking waits while any other navigation command is running. Your own `/nav`, or a plugin's, always wins, so you can still walk away from a seek zone.
 * With several seek rules whose zones don't overlap, nav stays in the one you're in. It only moves for another if a spot satisfies both.
