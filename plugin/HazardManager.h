@@ -97,6 +97,9 @@ struct HazardRule
 	HazardInsideAction inside = HazardInsideAction::Flee;
 	HazardReturn returnTo;               // avoid only: where autonomy goes when escaping (return=)
 	float priority = kHazardPriorityDefault;   // priority=: >= 1, kHazardPriorityInfinite, or the default
+	// despawn=stop|walk (avoid): whether an escape stops once the spawn it flees despawns; unset = the
+	// global HazardEscapeStopOnDespawn
+	std::optional<bool> despawnStop;
 	bool sticky = true;                  // keep tracking a matched spawn even if its name/type changes
 	bool enabled = true;
 	bool transient = false;              // added through the API without persisting (or by a lure)
@@ -264,6 +267,11 @@ public:
 	bool SetRuleMode(int id, HazardMode mode);
 	bool SetRuleReturn(int id, const HazardReturn& ret);
 	bool SetRulePriority(int id, float priority);
+	bool SetRuleDespawnStop(int id, std::optional<bool> stop);
+
+	// parse a despawn= value: stop, walk, or default (unset)
+	static bool ParseDespawn(std::string_view text, std::optional<bool>& out);
+	static const char* DespawnToString(const std::optional<bool>& stop);
 
 	// parse a where= value ("<Member>=<value>", "<Member>!=<value>", "<Member>~<value>") into the rule
 	static bool ParseWhere(std::string_view text, HazardRule& rule, std::string& error);

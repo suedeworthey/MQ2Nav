@@ -1887,6 +1887,19 @@ bool HazardManager::ParseRule(std::string_view args, HazardMode mode, HazardRule
 				return false;
 			}
 		}
+		else if (mq::ci_equals(key, "despawn"))
+		{
+			if (mode != HazardMode::Avoid)
+			{
+				error = "despawn= only applies to avoid rules (a seek move always stops when its zone is gone)";
+				return false;
+			}
+			if (!ParseDespawn(value, rule.despawnStop))
+			{
+				error = fmt::format("bad despawn '{}' (stop, walk or default)", value);
+				return false;
+			}
+		}
 		else
 		{
 			error = fmt::format("unknown option '{}'", arg);
@@ -1928,6 +1941,39 @@ std::string HazardManager::PriorityToString(float priority)
 	if (std::isinf(priority))
 		return "inf";
 	return fmt::format("{:g}", priority);
+}
+
+bool HazardManager::ParseDespawn(std::string_view text, std::optional<bool>& out)
+{
+	if (mq::ci_equals(text, "stop"))
+		out = true;
+	else if (mq::ci_equals(text, "walk") || mq::ci_equals(text, "continue") || mq::ci_equals(text, "finish"))
+		out = false;
+	else if (mq::ci_equals(text, "default") || text.empty())
+		out.reset();
+	else
+		return false;
+	return true;
+}
+
+const char* HazardManager::DespawnToString(const std::optional<bool>& stop)
+{
+	return !stop ? "default" : *stop ? "stop" : "walk";
+}
+
+bool HazardManager::SetRuleDespawnStop(int id, std::optional<bool> stop)
+{
+	for (HazardRule& rule : m_rules)
+	{
+		if (rule.id == id)
+		{
+			rule.despawnStop = stop;
+			if (!rule.transient)
+				SaveRules();
+			return true;
+		}
+	}
+	return false;
 }
 
 bool HazardManager::SetRulePriority(int id, float priority)
@@ -2152,6 +2198,8 @@ std::string HazardManager::DescribeRule(const HazardRule& rule) const
 	}
 	if (rule.priority != kHazardPriorityDefault)
 		text += fmt::format(" priority={}", PriorityToString(rule.priority));
+	if (rule.despawnStop)
+		text += fmt::format(" despawn={}", DespawnToString(rule.despawnStop));
 	if (!rule.sticky)
 		text += " sticky=off";
 	return text;
@@ -2920,13 +2968,16 @@ std::string HazardManager::SerializeRule(const HazardRule& rule) const
 		enabled ? 1 : 0,
 		ReturnToString(rule.returnTo));
 	// fields after the last one that's set are left off
-	const int extras = !rule.where.empty() ? 3 : rule.race >= 0 ? 2 : rule.priority != kHazardPriorityDefault ? 1 : 0;
+	const int extras = rule.despawnStop ? 4 : !rule.where.empty() ? 3 : rule.race >= 0 ? 2
+		: rule.priority != kHazardPriorityDefault ? 1 : 0;
 	if (extras >= 1)
 		line += fmt::format("|{}", PriorityToString(rule.priority));
 	if (extras >= 2)
 		line += rule.race >= 0 ? fmt::format("|{}", rule.race) : std::string("|");
 	if (extras >= 3)
 		line += fmt::format("|{}", rule.where);
+	if (extras >= 4)
+		line += fmt::format("|{}", DespawnToString(rule.despawnStop));
 	return line;
 }
 
@@ -2974,6 +3025,8 @@ bool HazardManager::DeserializeRule(std::string_view data, HazardRule& out) cons
 		if (!ParseWhere(parts[13], rule, error))
 			SPDLOG_WARN("Hazard: ignoring the where= of rule \"{}\": {}", rule.pattern, error);
 	}
+	if (parts.size() >= 15 && !ParseDespawn(parts[14], rule.despawnStop))
+		SPDLOG_WARN("Hazard: ignoring the despawn= '{}' of rule \"{}\"", parts[14], rule.pattern);
 
 	out = rule;
 	return true;
@@ -3563,7 +3616,7 @@ bool HazardManager::HandleLureCommand(const char* sub, char* mutableLine)
 static void HazardHelp()
 {
 	WriteChatf(PLUGIN_MSG "\aoHazard Commands:\ax");
-	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [priority=<n>|inf] [race=<id>] [where=<Member>=<value>] [sticky=on|off]\ax");
+	WriteChatf(PLUGIN_MSG "\ag/nav avoid add \"<name>\" [type=npc|untargetable|aura|object|...] [hard=<n>|rampage] [soft=<n>|rampage] [arc=front|back|left|right|<center>,<width>] [inside=flee|hold] [return=...] [priority=<n>|inf] [race=<id>] [where=<Member>=<value>] [despawn=stop|walk] [sticky=on|off]\ax");
 	WriteChatf(PLUGIN_MSG "    avoid every spawn whose name contains <name>. hard = never enter, soft = keep this far if possible.");
 	WriteChatf(PLUGIN_MSG "    race=<id> / where=<Member>=<value> (also != and ~ for contains, on any ${Spawn} member) tell apart same-named spawns, e.g. a red and a green aura; checked live. \ag/nav hazard inspect \"<name>\"\ax shows which properties differ.");
 	WriteChatf(PLUGIN_MSG "    Adding the same rule again replaces it; a spawn is tracked by its newest avoid rule and newest seek rule only.");
@@ -3576,7 +3629,7 @@ static void HazardHelp()
 	WriteChatf(PLUGIN_MSG "  type=ground matches ground items (by actor or display name).");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard on|off\ax - autonomy for this zone: get out of hazards without a nav command. Turns stick/moveto/follow off and pauses a macro/CWTN plugin while moving (macro/CWTN are resumed; set HazardMoveEndCommands to restore follow)");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard cwtn on|off|pause|manual|vorpal|<mode>\ax - during those moves, pause your CWTN class plugin or switch it to that mode (default: pause; only if ${CWTN.Paused} is FALSE). It's put back as it was once you're clear of hazards (HazardCWTNRestoreMs).");
-	WriteChatf(PLUGIN_MSG "\ag/nav hazard despawnstop on|off\ax - stop an escape where it is once the hazard it flees despawns and you're in no other hazard (default on); off walks on to the safe spot. return= moves always finish.");
+	WriteChatf(PLUGIN_MSG "\ag/nav hazard despawnstop on|off\ax - stop an escape where it is once the hazard it flees despawns and you're in no other hazard (default on); off walks on to the safe spot. return= moves always finish. Per rule: despawn=stop|walk, or \ag/nav avoid despawn <id|\"name\"> stop|walk|default\ax.");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard inspect \"<name>\"\ax - compare every spawn with that name, property by property, to find what tells them apart");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard measure \"<name>\" [chat=<text>]\ax - log your distance to it whenever a buff or debuff lands or fades (or chat mentions it), to find its radius; \agoff\ax for a summary");
 	WriteChatf(PLUGIN_MSG "\ag/nav hazard status|rescan\ax, \ag/nav hazard pathing on|off\ax, \ag/nav hazard show on|off\ax, \ag/nav hazard thickness <ft>\ax, \ag/nav hazard map on|off\ax");
@@ -3750,6 +3803,42 @@ bool HazardManager::HandleCommand(const char* line)
 				const HazardRule* rule = FindRule(id);
 				SPDLOG_INFO("Rule {}: priority {}{}", id, PriorityToString(rule->EffectivePriority()),
 					priority == kHazardPriorityDefault ? " (default)" : "");
+			}
+			return true;
+		}
+
+		// /nav avoid despawn <id|"name"> stop|walk|default
+		if (!_stricmp(sub, "despawn"))
+		{
+			char value[MAX_STRING] = { 0 };
+			GetArg(value, mutableLine, 4);
+			std::optional<bool> stop;
+			if (mode != HazardMode::Avoid || !arg[0] || !value[0] || !ParseDespawn(value, stop))
+			{
+				SPDLOG_ERROR("Usage: /nav avoid despawn <id|\"name\"> stop|walk|default");
+				return true;
+			}
+
+			std::vector<int> ids;
+			for (const HazardRule& rule : m_rules)
+			{
+				if (rule.ConfiguredMode() != mode)
+					continue;
+				if (IsNumber(arg) ? rule.id == GetIntFromString(arg, 0) : mq::ci_equals(rule.pattern, arg))
+					ids.push_back(rule.id);
+			}
+			if (ids.empty())
+			{
+				SPDLOG_ERROR("No {} rule {}", cmd, arg);
+				return true;
+			}
+
+			for (int id : ids)
+			{
+				SetRuleDespawnStop(id, stop);
+				SPDLOG_INFO("Rule {}: when it despawns, an escape {}", id,
+					!stop ? fmt::format("follows the global setting ({})", settings.hazard_escape_stop_on_despawn ? "stop" : "walk")
+					: *stop ? std::string("stops") : std::string("walks on to the safe spot"));
 			}
 			return true;
 		}

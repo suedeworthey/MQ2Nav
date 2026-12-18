@@ -613,7 +613,11 @@ void HazardMover::OnPulse()
 		// the hazard we're fleeing is gone (despawned, or its rule turned off): with nothing else to get out
 		// of, stop here instead of walking on to a spot picked for a hazard that isn't there any more.
 		// A return= move still finishes: the camp or the raid is where the player wants to be anyway.
-		if (settings.hazard_escape_stop_on_despawn && !m_moveIsReturn)
+		// The rule's despawn= wins over the global setting (a rule removed meanwhile: the global one).
+		const HazardRule* fledRule = m_manager->GetRule(m_moveRuleId);
+		const bool stopOnDespawn = fledRule && fledRule->despawnStop
+			? *fledRule->despawnStop : settings.hazard_escape_stop_on_despawn;
+		if (stopOnDespawn && !m_moveIsReturn)
 		{
 			const bool fledGone = std::none_of(snapshot->hazards.begin(), snapshot->hazards.end(),
 				[&](const HazardEntry& h)

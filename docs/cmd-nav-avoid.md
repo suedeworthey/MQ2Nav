@@ -9,9 +9,10 @@ tags:
 
 <!--cmd-syntax-start-->
 ```eqcommand
-/nav avoid add "<name>" [type=<type>] [race=<id>] [where=<Member>=<value>] [hard=<n>|rampage] [soft=<n>|rampage] [arc=<arc>] [inside=flee|hold] [return=<where>] [priority=<n>|inf] [sticky=on|off]
+/nav avoid add "<name>" [type=<type>] [race=<id>] [where=<Member>=<value>] [hard=<n>|rampage] [soft=<n>|rampage] [arc=<arc>] [inside=flee|hold] [return=<where>] [priority=<n>|inf] [despawn=stop|walk] [sticky=on|off]
 /nav avoid return <id|"name"> <where>|none
 /nav avoid priority <id|"name"> <n>|inf|default
+/nav avoid despawn <id|"name"> stop|walk|default
 /nav avoid remove <id|"name">
 /nav avoid enable|disable <id>
 /nav avoid list
@@ -33,6 +34,7 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 | `race=<id>` | Only match spawns of this race, to tell apart same-named spawns such as a red and a green aura. `list` shows each tracked spawn's race. |
 | `where=<Member>=<value>` | Only match spawns whose `${Spawn[...].<Member>}` equals the value (`!=`: differs, `~`: contains; case-insensitive). Checked while tracked, so a spawn that changes moves to the rule it matches now. `/nav hazard inspect "<name>"` shows which members differ between same-named spawns. |
 | `priority=<n>` | When rules conflict, the higher priority wins: autonomy may stand in or cross this hazard to keep a rule of higher priority. A number from 1 up, or `inf` (default): never. See [Priorities](hazards.md#priorities). |
+| `despawn=stop\|walk` | When this spawn despawns while autonomy is escaping it: `stop` where you are, or `walk` on to the safe spot (e.g. an aura that respawns in place). Left out, `/nav hazard despawnstop` decides (default: stop). Moves to a `return=` point always finish. |
 | `type=<type>` | Only match this spawn type: `any` (default), `npc`, `pc`, `pet`, `mercenary`, `untargetable`, `aura`, `object`, `chest`, `trap`, `trigger`, `timer`, `banner`, `campfire`, `corpse`, `mount`, `flyer`, `item`. `type=ground` matches ground items instead of spawns. |
 | `hard=<n>` | Never enter this radius. Default 15. `radius=` is the same. `rampage` = your melee range to the spawn + 5. |
 | `soft=<n>` | Stay outside this radius when reasonable. Default: hard + 10. |
@@ -45,6 +47,7 @@ Manages hazard rules for the current zone: spawns that every MQ2Nav path must st
 | `remove <id>` | Remove a rule by the id shown in `list`. `remove "<name>"` removes every rule with that exact name. |
 | `enable` / `disable <id>` | Turn a rule on or off without deleting it. |
 | `priority <id\|"name"> <n>` | Set the priority of an existing rule (`inf`, a number, or `default`). With a name, every avoid rule with exactly that name changes. |
+| `despawn <id\|"name"> stop\|walk\|default` | Set `despawn=` on an existing rule; `default` goes back to the global setting. |
 | `return <id\|"name"> <where>` | Set the return point of an existing rule (same values as `return=`), or remove it with `none`. With a name, every avoid rule with exactly that name changes. |
 | `list` | Avoid rules for this zone and the spawns each one tracks, with distance, `[INSIDE]` and `[renamed]`. |
 | `clear` | Remove every avoid rule for this zone (seek rules stay). |
